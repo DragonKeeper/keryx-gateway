@@ -155,8 +155,10 @@ fn decrypt(request: &LocalRequest, status: &RelayStatus) -> Result<Option<Answer
                 };
                 AnswerContent::Decision { decision }
             } else {
+                let text = keryx_verifiable_inference::answer::decode(&body)
+                    .map_or(&body[..], |(text, _)| text);
                 AnswerContent::Chat {
-                    text: String::from_utf8_lossy(&body).into_owned(),
+                    text: String::from_utf8_lossy(text).into_owned(),
                 }
             };
             return Ok(Some(Answer {
