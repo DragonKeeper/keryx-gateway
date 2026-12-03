@@ -1,0 +1,13 @@
+{
+  "name": "keryx-gateway-elizaos-demo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "demo": "node demo.mjs"
+  },
+  "dependencies": {
+    "@elizaos/core": "2.0.5",
+    "@elizaos/plugin-openai": "2.0.5"
+  }
+}

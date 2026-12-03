@@ -1,0 +1,214 @@
+use super::*;
+use serde_json::Value;
+use std::{path::PathBuf, sync::Mutex};
+
+const TEST_KEY: &str = "gateway-fixture-key";
+const TEST_REPLY: &str = "This is a synthetic Keryx reply.";
+const REQUEST_TX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+type Observed = Arc<Mutex<Vec<(u8, u32, String, String)>>>;
+
+struct Fixture(Observed);
+
+impl Backend for Fixture {
+    async fn models(&self) -> Result<Vec<ChatModel>, ApiError> {
+        Ok(vec![ChatModel {
+            tier: 2,
+            kind: "chat".into(),
+            model_id: "a".repeat(64),
+            name: "Synthetic chat model".into(),
+            cost_sompi: 180_000_000,
+            eligible_miners: 1,
+        }])
+    }
+
+    async fn complete(&self, input: RequestInput, key: &str) -> Result<Completion, ApiError> {
+        self.0.lock().unwrap().push((
+            input.tier,
+            input.max_tokens,
+            input.prompt.to_string(),
+            key.to_owned(),
+        ));
+        if key == "pending-request" {
+            return Err(ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "keryx_request_pending",
+                "Synthetic pending request.",
+            )
+            .for_transaction(REQUEST_TX));
+        }
+        Ok(Completion {
+            text: TEST_REPLY.into(),
+            receipt: Receipt {
+                network: "testnet-10".into(),
+                model_id: "a".repeat(64),
+                request_transaction_id: REQUEST_TX.into(),
+                response_transaction_id: "2".repeat(64),
+                accepting_block: "3".repeat(64),
+                cost_sompi: 180_000_000,
+            },
+        })
+    }
+}
+
+async fn start_fixture() -> (String, Observed, tokio::task::JoinHandle<()>) {
+    let seen = Observed::default();
+    let app = Gateway::router(
+        Fixture(seen.clone()),
+        Zeroizing::new(TEST_KEY.into()),
+        180_000_000,
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, seen, server)
+}
+
+#[tokio::test]
+async fn chat_completions_preserve_role_order_and_return_chain_receipts() {
+    let (base, seen, server) = start_fixture().await;
+    let client = crate::relay_client().unwrap();
+    let models = client
+        .get(format!("{base}/models"))
+        .bearer_auth(TEST_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models.status(), StatusCode::OK);
+    let models = models.json::<Value>().await.unwrap();
+    assert_eq!(models["data"][0]["id"], "keryx-t2");
+    let response = client
+        .post(format!("{base}/chat/completions"))
+        .bearer_auth(TEST_KEY)
+        .header("Idempotency-Key", "explicit-key")
+        .json(&json!({
+            "model": "keryx-t2", "max_completion_tokens": 64, "temperature": 0.3,
+            "messages": [
+                {"role":"system","content":"Answer briefly."},
+                {"role":"user","content":[{"type":"text","text":"First question"}]},
+                {"role":"assistant","content":"First answer"},
+                {"role":"user","content":"Second question"}
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["x-keryx-request-transaction-id"],
+        REQUEST_TX
+    );
+    assert_eq!(response.headers()["idempotency-key"], "explicit-key");
+    let payload: Value = response.json().await.unwrap();
+    assert_eq!(payload["object"], "chat.completion");
+    assert_eq!(payload["model"], "keryx-t2");
+    assert_eq!(payload["choices"][0]["message"]["content"], TEST_REPLY);
+    assert_eq!(payload["keryx"]["request_transaction_id"], REQUEST_TX);
+    {
+        let seen = seen.lock().unwrap();
+        let [(tier, tokens, prompt, key)] = &seen[..] else {
+            panic!("expected one backend request")
+        };
+        assert_eq!((*tier, *tokens, key.as_str()), (2, 64, "explicit-key"));
+        let mut previous = 0;
+        for value in [
+            "Answer briefly.",
+            "First question",
+            "First answer",
+            "Second question",
+        ] {
+            let position = prompt.find(value).unwrap();
+            assert!(position > previous);
+            previous = position;
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn validates_authentication_and_unsupported_requests_before_preparation() {
+    let (base, seen, server) = start_fixture().await;
+    let client = crate::relay_client().unwrap();
+    let endpoint = format!("{base}/chat/completions");
+    let request = json!({"model":"keryx-t2","messages":[{"role":"user","content":"Hi."}]});
+    let unauthorized = client.post(&endpoint).json(&request).send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    for (field, value) in [
+        ("model", json!("keryx-t0")),
+        ("stream", json!(true)),
+        ("max_tokens", json!(4097)),
+        (
+            "tools",
+            json!([{"type":"function","function":{"name":"send"}}]),
+        ),
+    ] {
+        let mut input = request.clone();
+        input[field] = value;
+        let rejected = client
+            .post(&endpoint)
+            .bearer_auth(TEST_KEY)
+            .json(&input)
+            .send()
+            .await
+            .unwrap();
+        assert!(rejected.status().is_client_error());
+        assert!(rejected.json::<Value>().await.unwrap()["error"]["code"].is_string());
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn pending_response_includes_the_transaction_and_retry_key() {
+    let (base, _, server) = start_fixture().await;
+    let response = crate::relay_client()
+        .unwrap()
+        .post(format!("{base}/chat/completions"))
+        .bearer_auth(TEST_KEY)
+        .header("Idempotency-Key", "pending-request")
+        .json(&json!({"model":"keryx-t2","messages":[{"role":"user","content":"Hi."}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        response.headers()["x-keryx-request-transaction-id"],
+        REQUEST_TX
+    );
+    assert_eq!(response.headers()["idempotency-key"], "pending-request");
+    assert_eq!(response.headers()["x-should-retry"], "false");
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires the installed ElizaOS example dependencies"]
+async fn published_elizaos_plugin_calls_chat_completions() {
+    let example = PathBuf::from(
+        env::var_os("KERYX_ELIZAOS_SMOKE_SCRIPT").expect("set the example script path"),
+    );
+    let (base, seen, server) = start_fixture().await;
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("node")
+            .arg(example)
+            .env("OPENAI_BASE_URL", base)
+            .env("OPENAI_API_KEY", TEST_KEY)
+            .env("OPENAI_SMALL_MODEL", "keryx-t2")
+            .arg("Answer this fixture.")
+            .output()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "ElizaOS failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains(TEST_REPLY));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, 2);
+    assert!(seen[0].2.contains("Answer this fixture."));
+    assert!(!seen[0].3.is_empty());
+    server.abort();
+}

@@ -4,11 +4,14 @@ Keryx Agent API provides a public HTTP API and an MCP server for Keryx inference
 
 The native `/v1/requests` endpoints accept transactions signed by the caller. In native mode, the agent keeps the wallet on its own machine. The hosting domain and Keryx node configuration apply to both modes.
 
+The Rust gateway serves H18 chat models through the OpenAI Chat Completions format. It shares the native wallet code and uses the relay to submit requests and track responses. [ElizaOS demonstration](examples/elizaos/README.md)
+
 | Path | Purpose |
 | --- | --- |
 | `bin/windows-amd64/keryx-agent-api.exe` | Windows x64 API server |
 | `bin/linux-amd64/keryx-agent-api` | Linux x86-64 API server |
 | `bin/windows-amd64/keryx-agent.exe` | Windows wallet component and native command-line client |
+| `bin/windows-amd64/keryx-gateway.exe` | OpenAI-compatible H18 chat gateway |
 | `agent/` | Wallet component and native client source for Windows and Linux |
 | `relay/` | Server source and OpenAPI specification |
 | `Caddyfile` | HTTPS reverse proxy configuration |
@@ -24,9 +27,10 @@ go build -mod=readonly -trimpath -o ../bin/windows-amd64/keryx-agent-api.exe .
 Pop-Location
 cargo build --locked --release --manifest-path agent/Cargo.toml
 Copy-Item agent/target/release/keryx-agent.exe bin/windows-amd64/
+Copy-Item agent/target/release/keryx-gateway.exe bin/windows-amd64/
 ```
 
-On Linux x86-64, run `sh ./build-linux.sh` from the repository root. The relay and the wallet component are built into `bin/linux-amd64/`.
+On Linux x86-64, run `sh ./build-linux.sh` from the repository root. The relay, wallet client, and gateway are built into `bin/linux-amd64/`.
 
 ## Start the API server
 

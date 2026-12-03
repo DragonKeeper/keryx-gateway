@@ -1,0 +1,52 @@
+# Keryx Gateway v0.1 and ElizaOS
+
+The demo makes one text call through ElizaOS's published OpenAI plugin. The Rust gateway accepts the OpenAI Chat Completions format, prepares and signs the sealed request with the shared H18 wallet, and uses the existing Keryx relay to submit the transaction and track its encrypted answer.
+
+## Run the gateway
+
+Use the testnet-10 network with a synced Keryx node running `v1.6.9-PoM` and `--utxoindex`, an H18 chat provider, and the [Keryx relay](../../README.md#start-the-api-server) on the same network. Run these PowerShell commands from the repository root.
+
+```powershell
+$env:KERYX_NETWORK = 'testnet-10'
+$env:KERYX_AGENT_DATA_DIR = Join-Path (Get-Location) 'keryx-wallet-gateway-testnet-10'
+$env:KERYX_API_URL = 'http://127.0.0.1:8787'
+cargo run --locked --manifest-path agent/Cargo.toml --bin keryx-agent -- init
+```
+
+Fund the returned demo wallet address with testnet KRX. The wallet needs enough spendable funds for the request plus the change output described in the [native client guide](../../README.md#call-the-native-api-from-an-agent). Set a private gateway token and the maximum cost in sompi. This example allows up to 1.8 KRX per request, the minimum cost of tier 2.
+
+```powershell
+$env:KERYX_GATEWAY_API_KEY = 'replace-with-your-private-demo-token'
+$env:KERYX_GATEWAY_MAX_COST_SOMPI = '180000000'
+cargo run --locked --manifest-path agent/Cargo.toml --bin keryx-gateway
+```
+
+The gateway defaults to `127.0.0.1:8788` and holds the demo wallet's local lock for its lifetime. Set `KERYX_GATEWAY_ADDR` to choose a different listen address. `KERYX_GATEWAY_WAIT_SECONDS` controls the wait for a confirmed answer and defaults to 120 seconds.
+
+## Run the ElizaOS demo
+
+In another terminal, set `OPENAI_API_KEY` to the gateway token. The included script uses the published ElizaOS model plugin at version 2.0.5.
+
+```powershell
+$env:OPENAI_BASE_URL = 'http://127.0.0.1:8788/v1'
+$env:OPENAI_API_KEY = 'replace-with-your-private-demo-token'
+$env:OPENAI_SMALL_MODEL = 'keryx-t2'
+Set-Location examples/elizaos
+npm ci --ignore-scripts
+npm run demo -- 'Explain what a Keryx inference receipt shows.'
+```
+
+The script prints the assistant's text and the Keryx request transaction ID. For an interrupted call, set `KERYX_DEMO_REQUEST_KEY` to the key printed by the script and rerun the same prompt and model. The same key and request reuse the signed transaction, including after a gateway restart.
+
+## HTTP surface
+
+| Route | Behavior |
+| --- | --- |
+| `GET /v1/models` | Lists the active H18 chat tiers as `keryx-t2` through `keryx-t7` with their costs and provider counts |
+| `POST /v1/chat/completions` | Accepts a model and text messages and returns one assistant reply after confirmation |
+
+Both routes use a bearer token. Chat uses `max_tokens` or `max_completion_tokens`, defaults to 256, and preserves text message order. The miner controls sampling. The response includes a `keryx` receipt with the network, model ID, cost, request and response transaction IDs, and accepting block.
+
+Pass an `Idempotency-Key` header to reuse the same signed transaction if a request is interrupted. When the wait expires, the gateway returns `keryx_request_pending` with the transaction ID and retry key in the response headers. A new key prepares a new paid request.
+
+The local smoke test calls the real ElizaOS plugin over HTTP with synthetic inference. A separate local test verifies signing, decryption, and transaction reuse after a restart against a simulated node and relay. Funded network validation is pending.
