@@ -1,8 +1,10 @@
+mod decision;
 mod node;
 mod store;
 
 use anyhow::{Context, Result, bail, ensure};
-use keryx_inference::{PrivateRequestSecret, open_response};
+use keryx_consensus_core::config::params::is_decision_model;
+use keryx_inference::{AiRequestPayload, PrivateRequestSecret, open_response};
 use keryx_rpc_core::{RpcHash, RpcTransaction};
 use keryx_wrpc_client::prelude::{NetworkId, NetworkType, WrpcEncoding};
 use reqwest::{Client, Response, Url};
@@ -12,10 +14,11 @@ use sha2::{Digest, Sha256};
 use std::{env, fs::File, io::Read, path::PathBuf, time::Duration};
 use zeroize::Zeroizing;
 
+use decision::{DecisionInput, DecisionResult};
 use node::Node;
 use store::Store;
 
-const USAGE: &str = "keryx-agent init\nkeryx-agent prepare TIER PROMPT_FILE MAX_COST_SOMPI [MAX_TOKENS]\nkeryx-agent export TRANSACTION_ID\nkeryx-agent submit TRANSACTION_ID\nkeryx-agent result TRANSACTION_ID";
+const USAGE: &str = "keryx-agent init\nkeryx-agent prepare TIER PROMPT_FILE MAX_COST_SOMPI [MAX_TOKENS]\nkeryx-agent prepare-decision TIER DECISION_JSON_FILE MAX_COST_SOMPI\nkeryx-agent export TRANSACTION_ID\nkeryx-agent submit TRANSACTION_ID\nkeryx-agent result TRANSACTION_ID";
 
 struct Config {
     network: NetworkId,
@@ -66,6 +69,8 @@ pub(crate) struct RequestInput {
     max_tokens: u32,
     #[serde(rename = "max_cost_sompi")]
     max_cost: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision: Option<DecisionInput>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,6 +93,12 @@ struct PublicRequest<'a> {
 }
 
 impl LocalRequest {
+    fn model_id(&self) -> Result<[u8; 32]> {
+        let payload = AiRequestPayload::deserialize(&self.transaction.payload)
+            .context("invalid saved AiRequest payload")?;
+        Ok(payload.model_id)
+    }
+
     fn public(&self) -> PublicRequest<'_> {
         PublicRequest {
             network: &self.network,
@@ -115,13 +126,22 @@ struct EncryptedAnswer {
 
 #[derive(Serialize)]
 struct Answer {
-    text: String,
+    #[serde(flatten)]
+    content: AnswerContent,
     transaction_id: String,
     accepting_block: String,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum AnswerContent {
+    Chat { text: String },
+    Decision { decision: DecisionResult },
+}
+
 fn decrypt(request: &LocalRequest, status: &RelayStatus) -> Result<Option<Answer>> {
     let secret = PrivateRequestSecret::from_hex(&request.secret)?;
+    let decision = is_decision_model(&request.model_id()?);
     for answer in &status.answers {
         if let Ok(body) = open_response(
             &secret,
@@ -129,8 +149,18 @@ fn decrypt(request: &LocalRequest, status: &RelayStatus) -> Result<Option<Answer
             &answer.escrow_key.as_bytes(),
             &answer.encrypted_body,
         ) {
+            let content = if decision {
+                let Some(decision) = DecisionResult::decode(&body) else {
+                    continue;
+                };
+                AnswerContent::Decision { decision }
+            } else {
+                AnswerContent::Chat {
+                    text: String::from_utf8_lossy(&body).into_owned(),
+                }
+            };
             return Ok(Some(Answer {
-                text: String::from_utf8_lossy(&body).into_owned(),
+                content,
                 transaction_id: answer.transaction_id.to_string(),
                 accepting_block: answer.accepting_block.to_string(),
             }));
@@ -202,7 +232,7 @@ async fn main() -> Result<()> {
                 json!({"network": config.network.to_string(), "funding_address": wallet.address.to_string()})
             );
         }
-        "prepare-job" if args.len() == 2 => {
+        "prepare-job" if (2..=3).contains(&args.len()) => {
             let key = &args[1];
             ensure!(
                 key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -212,6 +242,11 @@ async fn main() -> Result<()> {
             std::io::stdin().take(262_145).read_to_end(&mut bytes)?;
             ensure!(bytes.len() <= 262_144, "input too large");
             let input: RequestInput = serde_json::from_slice(&bytes)?;
+            let expected_model = args
+                .get(2)
+                .map(|id| id.parse::<RpcHash>())
+                .transpose()?
+                .map(|hash| hash.as_bytes());
             let canonical = Zeroizing::new(serde_json::to_vec(&input)?);
             let fingerprint = hex::encode(Sha256::digest(&canonical));
             let request = match store.prepared(key)? {
@@ -220,13 +255,19 @@ async fn main() -> Result<()> {
                         saved.prepare_fingerprint.as_ref() == Some(&fingerprint),
                         "the preparation key belongs to a different request"
                     );
+                    if let Some(model) = expected_model {
+                        ensure!(
+                            saved.model_id()? == model,
+                            "the saved request uses a different model"
+                        );
+                    }
                     saved
                 }
                 None => {
                     let wallet = store.wallet(config.network, false)?;
                     let reserved = store.reserved(&config.network.to_string())?;
                     let node = Node::connect(&config, wallet).await?;
-                    let mut request = node.prepare(&input, &reserved).await?;
+                    let mut request = node.prepare(&input, expected_model, &reserved).await?;
                     request.prepare_key = Some(key.clone());
                     request.prepare_fingerprint = Some(fingerprint);
                     store.save(&request)?;
@@ -260,25 +301,35 @@ async fn main() -> Result<()> {
                 json!({"transaction_id": status.transaction_id.to_string(), "state": status.state, "answer": decrypt(&request, &status)?})
             );
         }
-        "prepare" if (4..=5).contains(&args.len()) => {
+        command @ ("prepare" | "prepare-decision")
+            if args.len() == 4 || (command == "prepare" && args.len() == 5) =>
+        {
             let mut prompt = Zeroizing::new(String::new());
-            File::open(&args[2])
-                .context("open the prompt file")?
-                .take(65_537)
-                .read_to_string(&mut prompt)?;
-            ensure!(prompt.len() <= 65_536, "prompt file exceeds 64 KiB");
+            let file = File::open(&args[2]).context("open the inference input file")?;
+            let (decision, max_tokens) = if command == "prepare-decision" {
+                let mut bytes = Zeroizing::new(Vec::new());
+                file.take(262_145).read_to_end(&mut bytes)?;
+                ensure!(bytes.len() <= 262_144, "decision file exceeds 256 KiB");
+                (Some(serde_json::from_slice(&bytes)?), 0)
+            } else {
+                file.take(65_537).read_to_string(&mut prompt)?;
+                ensure!(prompt.len() <= 65_536, "prompt file exceeds 64 KiB");
+                let limit = args
+                    .get(4)
+                    .map_or(Ok(256), |arg| arg.parse().context("invalid token limit"))?;
+                (None, limit)
+            };
             let input = RequestInput {
                 tier: args[1].parse().context("invalid model tier")?,
                 prompt,
                 max_cost: args[3].parse().context("invalid spending cap in sompi")?,
-                max_tokens: args
-                    .get(4)
-                    .map_or(Ok(256), |arg| arg.parse().context("invalid token limit"))?,
+                max_tokens,
+                decision,
             };
             let wallet = store.wallet(config.network, false)?;
             let reserved = store.reserved(&config.network.to_string())?;
             let node = Node::connect(&config, wallet).await?;
-            let request = node.prepare(&input, &reserved).await?;
+            let request = node.prepare(&input, None, &reserved).await?;
             store.save(&request)?;
             println!(
                 "{}",

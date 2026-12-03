@@ -154,28 +154,28 @@ itertools 0.13.0 | MIT OR Apache-2.0 | https://github.com/rust-itertools/itertoo
 itoa 1.0.19 | MIT OR Apache-2.0 | https://github.com/dtolnay/itoa
 js-sys 0.3.77 | MIT OR Apache-2.0 | https://github.com/rustwasm/wasm-bindgen/tree/master/crates/js-sys
 keccak 0.1.6 | Apache-2.0 OR MIT | https://github.com/RustCrypto/sponges/tree/master/keccak
-keryx-addresses 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-consensus-client 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-consensus-core 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-consensus-notify 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-consensus-wasm 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-core 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-hashes 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-index-core 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-inference 1.6.7 | ISC | 
-keryx-math 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-merkle 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-mining-errors 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-muhash 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-notify 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-rpc-core 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-rpc-macros 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-txscript 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-txscript-errors 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-utils 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-verifiable-inference 1.6.7 | ISC | 
-keryx-wasm-core 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
-keryx-wrpc-client 1.6.7 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-addresses 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-consensus-client 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-consensus-core 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-consensus-notify 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-consensus-wasm 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-core 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-hashes 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-index-core 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-inference 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-math 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-merkle 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-mining-errors 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-muhash 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-notify 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-rpc-core 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-rpc-macros 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-txscript 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-txscript-errors 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-utils 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-verifiable-inference 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-wasm-core 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
+keryx-wrpc-client 1.6.9 | ISC | https://github.com/Keryx-Labs/keryx-node
 kv-log-macro 1.0.7 | MIT OR Apache-2.0 | https://github.com/yoshuawuyts/kv-log-macro
 lazy_static 1.5.1 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs
 libc 0.2.191 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc

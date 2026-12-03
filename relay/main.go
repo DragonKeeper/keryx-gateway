@@ -52,7 +52,7 @@ func run() error {
 	switch netName {
 	case "mainnet":
 	case "testnet-10":
-		activation, rpcPort = 3_500, "24210"
+		activation, rpcPort = 1, "24210"
 	default:
 		return errors.New("KERYX_NETWORK must be mainnet or testnet-10")
 	}

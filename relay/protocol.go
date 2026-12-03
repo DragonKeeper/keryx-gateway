@@ -17,6 +17,8 @@ const (
 	aiResponseSubnet = "0400000000000000000000000000000000000000"
 	vaultScript      = "00006a0761697661756c74"
 	minimumFee       = 30_000_000
+	chatModel        = "chat"
+	decisionModel    = "decision"
 )
 
 var envelopeMagic = []byte{0, 'K', 'X', 'P', 1}
@@ -25,19 +27,47 @@ type model struct {
 	Tier           int    `json:"tier"`
 	Name           string `json:"name"`
 	ID             string `json:"model_id"`
+	Kind           string `json:"kind"`
 	Reward         uint64 `json:"reward_sompi"`
 	Fee            uint64 `json:"fee_sompi"`
 	Cost           uint64 `json:"cost_sompi"`
 	EligibleMiners int    `json:"eligible_miners"`
 }
 
-// Model ordering and rewards come from service_tiers(true) and INFERENCE_REWARD_MINIMUMS_FLAT.
-var models = []model{
-	{Tier: 0, Name: "Qwen3.5-9B", ID: "bd34568cd89f5f19c6c3a6e1a61b929bc868709409eaad8e672d85f3c1eb5710", Reward: 50_000_000},
-	{Tier: 1, Name: "GLM-4-9B", ID: "fa2f13be0850e26c5ce86c7ac79da85e300c1da8b3290f9a18d47105f1f2140a", Reward: 100_000_000},
-	{Tier: 2, Name: "Gemma-4-12B", ID: "399984045600f7d58d1b2cf01e6a4bf466fa15c7ac31bd0dd1a71e003b617cc6", Reward: 150_000_000},
-	{Tier: 3, Name: "Qwen3.8-27B", ID: "73740b443bdc00afda5fa34eb9999d3fea77dcc3f6de238fab701394cdc96fb3", Reward: 200_000_000},
-	{Tier: 4, Name: "Kimi-Linear-48B", ID: "3dc09358ad75c6ef0c9c86ee4f47c4d6acda961fecbd0e4f9cf55e8f0fdffddb", Reward: 250_000_000},
+// Match service_tiers and the flat reward tables in keryx-node v1.6.9-PoM.
+var legacyModels = []model{
+	{Tier: 0, Name: "Qwen3.5-9B", ID: "bd34568cd89f5f19c6c3a6e1a61b929bc868709409eaad8e672d85f3c1eb5710", Kind: chatModel, Reward: 50_000_000},
+	{Tier: 1, Name: "GLM-4-9B", ID: "fa2f13be0850e26c5ce86c7ac79da85e300c1da8b3290f9a18d47105f1f2140a", Kind: chatModel, Reward: 100_000_000},
+	{Tier: 2, Name: "Gemma-4-12B", ID: "399984045600f7d58d1b2cf01e6a4bf466fa15c7ac31bd0dd1a71e003b617cc6", Kind: chatModel, Reward: 150_000_000},
+	{Tier: 3, Name: "Qwen3.8-27B", ID: "73740b443bdc00afda5fa34eb9999d3fea77dcc3f6de238fab701394cdc96fb3", Kind: chatModel, Reward: 200_000_000},
+	{Tier: 4, Name: "Kimi-Linear-48B", ID: "3dc09358ad75c6ef0c9c86ee4f47c4d6acda961fecbd0e4f9cf55e8f0fdffddb", Kind: chatModel, Reward: 250_000_000},
+}
+
+var h18Models = []model{
+	{Tier: 0, Name: "Kev-4B", ID: "d32575e61af49d71fa6c310f6d6befe1fe4ba9e384bc03a16181940e5ceb5251", Kind: decisionModel, Reward: 50_000_000},
+	{Tier: 1, Name: "GLiDE-9B", ID: "d5a0880f9f329233f2e21dcf1dc9cc4381048003200961bb9c47cd67995f7181", Kind: decisionModel, Reward: 100_000_000},
+	{Tier: 2, Name: "Gemma-4-26B-A4B", ID: "01e32fef397f94ef3e0472720fad5a56dc3959529d104a354aaeb39b84e0b5f0", Kind: chatModel, Reward: 150_000_000},
+	{Tier: 3, Name: "Inkling-2-Mini", ID: "2a75de62c385b4e13408077f387d1c096188f64829e3cec431a928be5445ad8a", Kind: chatModel, Reward: 200_000_000},
+	{Tier: 4, Name: "Qwen3.8-27B TURBO", ID: "7b14b0b4aac301692a393d5c0746a8b73cc550d1fb5fde4aa99fe945bb267c15", Kind: chatModel, Reward: 250_000_000},
+	{Tier: 5, Name: "Ling-3.2-air", ID: "750e12bed07fd6c4975f67067a8dfd3cc356b42a4ea70a7c3618f1baa9f82931", Kind: chatModel, Reward: 275_000_000},
+	{Tier: 6, Name: "GLM-5.3-Flash", ID: "3660760659df7f1726c047de0b305462dcd4b22911622c03beee10cd29469967", Kind: chatModel, Reward: 300_000_000},
+	{Tier: 7, Name: "DeepSeek-V4.1-Flash", ID: "5b58145dacfc8565254f256ba00e9ee991d99958aeb133876768b13776ccbd75", Kind: chatModel, Reward: 400_000_000},
+}
+
+func modelsAt(network string, daa uint64) []model {
+	if (network == "mainnet" && daa >= 171_205_000) || (network == "testnet-10" && daa >= 3_000) {
+		return h18Models
+	}
+	return legacyModels
+}
+
+func findModel(models []model, id string) (model, bool) {
+	for _, candidate := range models {
+		if candidate.ID == id {
+			return candidate, true
+		}
+	}
+	return model{}, false
 }
 
 type outpoint struct {
@@ -73,53 +103,60 @@ func hashText(value string) bool {
 	return len(value) == 64 && err == nil && strings.ToLower(value) == value
 }
 
-// This is the TransactionID serialization for a normal signed Keryx transaction.
-// Signatures, sigop counts and mass are excluded. The node independently checks the ID and signatures.
-func (tx transaction) requestID() (string, error) {
+type validatedRequest struct {
+	ID      string
+	ModelID string
+}
+
+// Validate the envelope and both known lineups before looking up an existing submission.
+func (tx transaction) validateRequest() (validatedRequest, error) {
 	if tx.SubnetworkID != aiRequestSubnet || tx.Version != 0 || tx.Gas != 0 {
-		return "", errors.New("expected a signed Keryx AiRequest (subnet 03)")
+		return validatedRequest{}, errors.New("expected a signed Keryx AiRequest (subnet 03)")
 	}
 	if len(tx.Inputs) < 1 || len(tx.Inputs) > 32 || len(tx.Outputs) != 2 {
-		return "", errors.New("expected 1 to 32 signed inputs, one change output and one vault output")
+		return validatedRequest{}, errors.New("expected 1 to 32 signed inputs, one change output and one vault output")
 	}
 	payload, err := hex.DecodeString(tx.Payload)
 	if err != nil || len(payload) > 65536 || len(payload) < 52+51+80+16 {
-		return "", errors.New("invalid AiRequest payload")
+		return validatedRequest{}, errors.New("invalid AiRequest payload")
 	}
 	fee := binary.LittleEndian.Uint64(payload[44:52])
 	reward := binary.LittleEndian.Uint64(payload[36:44])
 	tokens := binary.LittleEndian.Uint32(payload[32:36])
-	if tokens == 0 || tokens > 4096 || fee < minimumFee ||
+	if tokens > 4096 || fee < minimumFee ||
 		tx.Outputs[0].Value == 0 || tx.Outputs[1].Value != reward ||
 		strings.ToLower(tx.Outputs[1].ScriptPublicKey) != vaultScript {
-		return "", errors.New("invalid request limits, fee or inference vault")
+		return validatedRequest{}, errors.New("invalid request limits, fee or inference vault")
 	}
 	modelID := hex.EncodeToString(payload[:32])
-	matched := false
-	for _, model := range models {
-		if model.ID == modelID && reward >= model.Reward {
-			matched = true
-			break
-		}
-	}
+	selected, matched := findModel(h18Models, modelID)
 	if !matched {
-		return "", errors.New("unsupported model or reward below the model minimum")
+		selected, matched = findModel(legacyModels, modelID)
+	}
+	if !matched || reward < selected.Reward {
+		return validatedRequest{}, errors.New("unsupported model or reward below the model minimum")
+	}
+	if (selected.Kind == decisionModel) != (tokens == 0) {
+		return validatedRequest{}, errors.New("decision models require zero max_tokens and chat models require a positive limit")
 	}
 	envelope := payload[52:]
 	recipients := int(envelope[50])
 	if !bytes.HasPrefix(envelope, envelopeMagic) || (envelope[5] != 2 && envelope[5] != 3) ||
 		recipients < 1 || recipients > 128 || len(envelope) < 51+80*recipients+16 {
-		return "", errors.New("expected an encrypted AiRequest envelope")
+		return validatedRequest{}, errors.New("expected an encrypted AiRequest envelope")
 	}
 	for index := 1; index < recipients; index++ {
 		offset := 51 + 80*index
 		if bytes.Compare(envelope[offset-80:offset-48], envelope[offset:offset+32]) >= 0 {
-			return "", errors.New("invalid responder order")
+			return validatedRequest{}, errors.New("invalid responder order")
 		}
 	}
-	return tx.id(payload)
+	id, err := tx.id(payload)
+	return validatedRequest{ID: id, ModelID: modelID}, err
 }
 
+// Signatures, sigop counts and mass are excluded from TransactionID. The node independently
+// checks the ID and signatures.
 func (tx transaction) id(payload []byte) (string, error) {
 	le := binary.LittleEndian
 	data := le.AppendUint16(nil, tx.Version)

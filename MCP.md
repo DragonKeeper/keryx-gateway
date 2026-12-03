@@ -22,18 +22,38 @@ Ask the operator for your API key and the HTTPS URL ending in `/mcp`. Set `KERYX
 
 Ask your assistant “List the available Keryx models and their costs.” It calls `keryx_models`. Then ask “Show my Keryx account” to get the wallet's deposit address, network, and spending limits. Fund the wallet on the network shown in the account details.
 
-For a first request, try “Use Keryx to get a second opinion on this function. Use tier 0, limit the response to 256 tokens, and spend at most 0.8 KRX.” The assistant calls `keryx_ask`, saves the returned request ID, and waits at least three seconds before calling `keryx_result`. The response becomes available after the network processes the request.
+For a first chat request, try “Use Keryx to get a second opinion on this function. Choose an available chat model, limit the response to 256 tokens, and spend at most 1.8 KRX.” The assistant calls `keryx_ask`, saves the returned request ID, and waits at least three seconds before calling `keryx_result`. The response becomes available after the network processes the request.
 
 | Tool | Purpose |
 | --- | --- |
 | `keryx_models` | List models, availability, and the minimum cost in sompi |
 | `keryx_account` | Get the account's deposit address, network, and spending limits |
-| `keryx_ask` | Submit inference with `prompt`, `tier`, `request_key`, `max_cost_sompi`, and optionally `max_tokens` |
+| `keryx_ask` | Submit chat or a decision with `tier`, `request_key`, `max_cost_sompi`, and either `prompt` or `decision`. Use `model_id` from the catalog to pin the selected model. |
 | `keryx_result` | Get the status and decrypted response for a request owned by the account |
 
 If a submission times out, retry with the **same `request_key` and parameters**. The service reuses the signed transaction. A new key starts a new billable request. Reserved amounts count toward the UTC day when the request was created, including preparations still pending. The wallet reserves inputs used in signed transactions to prevent concurrent reuse.
 
 The endpoint uses MCP Streamable HTTP with JSON responses and supports protocol versions 2025-03-26, 2025-06-18, and 2025-11-25. Poll `keryx_result` for requests that take longer. Tests cover authentication, tool calls, retries, and account isolation through simulated MCP exchanges. Live validation in each client with a synced Keryx node and active miners is still pending.
+
+### Decisions on H18
+
+After H18 activates on the selected network, tiers 0 and 1 accept typed decisions. Use `decision` in `keryx_ask` or `POST /v1/agent/requests`. Omit `prompt` and `max_tokens`. The following example submits a two-option choice to an active tier 0 model.
+
+```json
+{
+  "request_key": "review-queue-42",
+  "tier": 0,
+  "max_cost_sompi": 80000000,
+  "decision": {
+    "type": "choice",
+    "state": "The report describes an intermittent display issue.",
+    "instructions": "Choose the appropriate queue.",
+    "options": [{ "key": "frontend" }, { "key": "infrastructure" }]
+  }
+}
+```
+
+Use `choice` for keyed options, `score` for levels with a description, and `yes_no` with the option keys `false` and `true` in that order. The result returns `answer.decision.selected_index`, the zero-based index of the highest score. `positions` and `scores` follow the supplied option order. Chat results still contain `answer.text`.
 
 ## Set up the hosted service
 
@@ -43,7 +63,7 @@ Build the API relay and the wallet component using the instructions in [README.m
 sh ./build-linux.sh
 ```
 
-Use a synced Keryx node with `--utxoindex`. The relay uses JSON wRPC and the wallet component uses Borsh wRPC by default. Keep the node's wRPC endpoints private.
+Use a synced Keryx node running `v1.6.9-PoM` with `--utxoindex`. The relay uses JSON wRPC and the wallet component uses Borsh wRPC by default. Keep the node's wRPC endpoints private.
 
 | Network | JSON wRPC port | Borsh wRPC port |
 | --- | --- | --- |
@@ -86,7 +106,7 @@ The same account can call the HTTP API with `Authorization: Bearer YOUR_API_KEY`
 | Route | Purpose |
 | --- | --- |
 | `GET /v1/account` | Get account information |
-| `POST /v1/agent/requests` | Submit JSON with `request_key`, `prompt`, `tier`, `max_cost_sompi`, and optionally `max_tokens` |
+| `POST /v1/agent/requests` | Submit the same fields as `keryx_ask` |
 | `GET /v1/agent/requests/{request_id}` | Get the result for a request owned by the account |
 
 The server stores up to 4,096 hosted request records to preserve retry IDs. It rejects new requests once that capacity is reached. The native relay tracks accepted requests for 48 hours.

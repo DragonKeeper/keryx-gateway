@@ -151,9 +151,10 @@ func (s *server) modelList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	active := info.DAA >= s.activation
-	list := append([]model(nil), models...)
+	list := append([]model(nil), modelsAt(s.network, info.DAA)...)
 	if active && info.Synced {
 		var response struct {
+			DAA       uint64 `json:"virtualDaaScore"`
 			Providers []struct {
 				Tier   int    `json:"tier"`
 				Model  string `json:"modelId"`
@@ -164,6 +165,10 @@ func (s *server) modelList(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			upstreamError(w, err)
 			return
+		}
+		if response.DAA != 0 {
+			info.DAA = response.DAA
+			list = append(list[:0], modelsAt(s.network, info.DAA)...)
 		}
 		seen := make(map[[2]string]struct{})
 		for _, provider := range response.Providers {
@@ -224,11 +229,12 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusBadRequest, "invalid_transaction", "Use the native Keryx JSON transaction format.")
 		return
 	}
-	id, err := tx.requestID()
+	request, err := tx.validateRequest()
 	if err != nil {
 		problem(w, http.StatusBadRequest, "invalid_transaction", err.Error())
 		return
 	}
+	id := request.ID
 	guard := s.lock(id)
 	if !guard.TryLock() {
 		processing(w)
@@ -252,6 +258,15 @@ func (s *server) submit(w http.ResponseWriter, r *http.Request) {
 	}
 	if !info.Synced || info.DAA < s.activation {
 		problem(w, http.StatusServiceUnavailable, "inference_unavailable", "The node must be synced past the inference activation.")
+		return
+	}
+	if _, active := findModel(modelsAt(s.network, info.DAA), request.ModelID); !active {
+		if entry != nil {
+			// The retired transaction may already have reached the node before activation.
+			publishStatus(w, http.StatusAccepted, entry, s.network)
+			return
+		}
+		problem(w, http.StatusConflict, "model_inactive", "The signed request uses a model outside the node's active lineup.")
 		return
 	}
 	registeredNow := entry == nil

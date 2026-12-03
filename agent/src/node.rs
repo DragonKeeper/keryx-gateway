@@ -2,8 +2,13 @@ use crate::{Config, LocalRequest, RequestInput, store::Wallet};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use keryx_addresses::Address;
 use keryx_consensus_core::{
-    collateral::{private_cohort_rank, private_cohort_seed, private_target_cohort},
-    config::params::{INFERENCE_REWARD_MINIMUMS_FLAT, Params, safe_prompt_len, service_tiers},
+    collateral::{
+        AI_REQUEST_MAX_TOKENS_CAP, private_cohort_rank, private_cohort_seed, private_target_cohort,
+    },
+    config::params::{
+        INFERENCE_REWARD_MINIMUMS_FLAT, INFERENCE_REWARD_MINIMUMS_H18, Lineup, Params,
+        is_decision_model, safe_prompt_len,
+    },
     constants::{SOMPI_PER_KASPA, TX_VERSION},
     sign::{Signed, sign_with_multiple_v2},
     subnets::SUBNETWORK_ID_AI_REQUEST,
@@ -73,32 +78,9 @@ impl Node {
     pub(crate) async fn prepare(
         &self,
         input: &RequestInput,
+        expected_model: Option<[u8; 32]>,
         reserved: &Outpoints,
     ) -> Result<LocalRequest> {
-        let model = service_tiers(true)
-            .get(usize::from(input.tier))
-            .context("choose a model tier from 0 to 4")?
-            .model_id;
-        ensure!(
-            (1..=4096).contains(&input.max_tokens),
-            "max_tokens must be between 1 and 4096"
-        );
-        let max_prompt = safe_prompt_len(input.tier, input.max_tokens).unwrap_or_default() as usize;
-        ensure!(
-            !input.prompt.trim().is_empty() && input.prompt.len() <= max_prompt,
-            "the prompt must be non-empty and fit the model's context"
-        );
-        let reward = INFERENCE_REWARD_MINIMUMS_FLAT
-            .iter()
-            .find(|(id, _)| *id == model)
-            .context("model reward is unavailable")?
-            .1;
-        let fee = MIN_AI_REQUEST_PRIORITY_FEE;
-        ensure!(
-            reward + fee <= input.max_cost,
-            "the request would cost {} sompi, above the specified budget",
-            reward + fee
-        );
         let info = call(self.rpc.get_server_info()).await?;
         ensure!(
             info.network_id == self.network,
@@ -114,6 +96,19 @@ impl Node {
         );
         ensure!(info.has_utxo_index, "the trusted node needs --utxoindex");
         let providers = call(self.rpc.get_service_providers(None)).await?;
+        let (lineup, model, reward) =
+            request_model(&params, providers.virtual_daa_score, input.tier)?;
+        ensure!(
+            expected_model.is_none_or(|expected| expected == model),
+            "the selected model is no longer active at this tier"
+        );
+        let prompt = request_prompt(input, lineup, &model)?;
+        let fee = MIN_AI_REQUEST_PRIORITY_FEE;
+        ensure!(
+            reward + fee <= input.max_cost,
+            "the request would cost {} sompi, above the specified budget",
+            reward + fee
+        );
         let current = escrow_keys(&providers, input.tier, &model);
         ensure!(
             !current.is_empty(),
@@ -123,6 +118,10 @@ impl Node {
             .select_inputs(&info, reserved, reward + fee + MIN_CHANGE)
             .await?;
         let recent = call(self.rpc.get_service_providers(Some(SEAL_WINDOW_DAA))).await?;
+        ensure!(
+            Lineup::at(params.h18_activation, recent.virtual_daa_score) == lineup,
+            "the model lineup changed during preparation"
+        );
         let seed = private_cohort_seed(&TransactionOutpoint::from(selected[0].outpoint.clone()));
         let cohort = current
             .into_iter()
@@ -139,14 +138,8 @@ impl Node {
         extra.sort_by_cached_key(|key| (private_cohort_rank(&seed, key), *key));
         extra.truncate(MAX_PRIVATE_RECIPIENTS.saturating_sub(recipients.len()));
         recipients.extend(extra);
-        let (payload, secret) = seal_request(
-            model,
-            input.max_tokens,
-            reward,
-            fee,
-            input.prompt.as_bytes(),
-            &recipients,
-        )?;
+        let (payload, secret) =
+            seal_request(model, input.max_tokens, reward, fee, &prompt, &recipients)?;
         let tx = sign_request(
             &self.wallet.address,
             &self.wallet.key,
@@ -204,6 +197,58 @@ impl Node {
         }
         bail!("wallet needs {required} spendable sompi, including change")
     }
+}
+
+fn request_model(params: &Params, daa: u64, tier: u8) -> Result<(Lineup, [u8; 32], u64)> {
+    let lineup = Lineup::at(params.h18_activation, daa);
+    let tiers = lineup.tiers();
+    let model = tiers
+        .get(usize::from(tier))
+        .with_context(|| format!("choose a model tier from 0 to {}", tiers.len() - 1))?
+        .model_id;
+    let rewards = match lineup {
+        Lineup::H14 => INFERENCE_REWARD_MINIMUMS_FLAT,
+        Lineup::H18 => INFERENCE_REWARD_MINIMUMS_H18,
+    };
+    let reward = rewards
+        .iter()
+        .find(|(id, _)| *id == model)
+        .context("model reward is unavailable")?
+        .1;
+    Ok((lineup, model, reward))
+}
+
+fn request_prompt(
+    input: &RequestInput,
+    lineup: Lineup,
+    model: &[u8; 32],
+) -> Result<Zeroizing<Vec<u8>>> {
+    let max_prompt =
+        safe_prompt_len(input.tier, input.max_tokens, lineup).unwrap_or_default() as usize;
+    if is_decision_model(model) {
+        ensure!(
+            input.max_tokens == 0 && input.prompt.is_empty(),
+            "decision models require a typed decision with no chat prompt or token budget"
+        );
+        return input
+            .decision
+            .as_ref()
+            .context("provide a typed decision for this model")?
+            .encode(max_prompt);
+    }
+    ensure!(
+        input.decision.is_none(),
+        "chat models require a text prompt"
+    );
+    ensure!(
+        (1..=AI_REQUEST_MAX_TOKENS_CAP).contains(&input.max_tokens),
+        "max_tokens must be between 1 and {AI_REQUEST_MAX_TOKENS_CAP}"
+    );
+    ensure!(
+        !input.prompt.trim().is_empty() && input.prompt.len() <= max_prompt,
+        "the prompt must be non-empty and fit the model's context"
+    );
+    Ok(Zeroizing::new(input.prompt.as_bytes().to_vec()))
 }
 
 fn sign_request(
@@ -287,12 +332,19 @@ mod tests {
         seal_request_with_rng, seal_response,
     };
     use keryx_rpc_core::{RpcTransactionOutpoint, RpcUtxoEntry};
+    use keryx_verifiable_inference::decision::{DecisionAnswer, DecisionRequest, QuestionType};
     use keryx_wrpc_client::prelude::NetworkType;
     use rand::{SeedableRng, rngs::StdRng};
     use serde_json::json;
 
-    #[test]
-    fn signs_a_native_request_and_decrypts_a_relayed_answer() {
+    fn replay_inference(
+        model: [u8; 32],
+        max_tokens: u32,
+        reward: u64,
+        prompt: &[u8],
+        answer_body: &[u8],
+        export_var: &str,
+    ) -> serde_json::Value {
         let network = NetworkId::new(NetworkType::Mainnet);
         let funding_key = [6; 32];
         let miner_key = [7; 32];
@@ -302,15 +354,13 @@ mod tests {
             &escrow_pubkey_of(&funding_key).unwrap(),
         );
         let escrow = escrow_pubkey_of(&miner_key).unwrap();
-        let reward = 50_000_000;
         let fee = MIN_AI_REQUEST_PRIORITY_FEE;
-        let model = service_tiers(true)[0].model_id;
         let (payload, secret) = seal_request_with_rng(
             model,
-            100,
+            max_tokens,
             reward,
             fee,
-            b"Keryx replay fixture",
+            prompt,
             &[escrow],
             &mut StdRng::seed_from_u64(8),
         )
@@ -357,19 +407,15 @@ mod tests {
             &miner_key,
         )
         .unwrap();
-        assert_eq!(opened.prompt, b"Keryx replay fixture");
+        assert_eq!(opened.prompt, prompt);
         let block = RpcHash::from_bytes([2; 32]);
         let answer_id = RpcHash::from_bytes([3; 32]);
-        let encrypted = seal_response(
-            &opened.response_key,
-            &tx.id().as_bytes(),
-            b"Replayed Keryx answer",
-        );
+        let encrypted = seal_response(&opened.response_key, &tx.id().as_bytes(), answer_body);
         let response = AiResponsePayload::new_v2(
             tx.id().as_bytes(),
             0,
             [0; 34],
-            4,
+            max_tokens.min(4),
             AiResponder {
                 escrow_pubkey: escrow,
                 signature: [0; 64],
@@ -383,11 +429,7 @@ mod tests {
                 "encrypted_body": hex::encode(&encrypted),
             }],
         })).unwrap();
-        assert_eq!(
-            decrypt(&request, &status).unwrap().unwrap().text,
-            "Replayed Keryx answer"
-        );
-        if let Some(path) = std::env::var_os("KERYX_TEST_VECTOR") {
+        if let Some(path) = std::env::var_os(export_var) {
             let vector = json!({
                 "submit": request.public(), "id": request.transaction_id, "answer_id": answer_id,
                 "escrow": hex::encode(escrow), "encrypted": hex::encode(&encrypted),
@@ -397,12 +439,82 @@ mod tests {
                     "chainBlockAcceptedTransactions": [{
                         "acceptedTransactions": [
                             {"verboseData":{"transactionId": tx.id()}, "subnetworkId": SUBNETWORK_ID_AI_REQUEST},
-                            {"verboseData":{"transactionId": answer_id}, "subnetworkId": SUBNETWORK_ID_AI_RESPONSE, "payload": response.serialize()},
+                            {"verboseData":{"transactionId": answer_id}, "subnetworkId": SUBNETWORK_ID_AI_RESPONSE, "payload": hex::encode(response.serialize())},
                         ],
                     }],
                 }
             });
             std::fs::write(path, serde_json::to_vec_pretty(&vector).unwrap()).unwrap();
         }
+        serde_json::to_value(decrypt(&request, &status).unwrap().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn signs_a_native_request_and_decrypts_a_relayed_answer() {
+        let answer = replay_inference(
+            Lineup::H14.tiers()[0].model_id,
+            100,
+            50_000_000,
+            b"Keryx replay fixture",
+            b"Replayed Keryx answer",
+            "KERYX_TEST_VECTOR",
+        );
+        assert_eq!(answer["text"], "Replayed Keryx answer");
+    }
+
+    #[test]
+    fn selects_the_h18_lineup_at_each_network_gate() {
+        for (network, gate) in [
+            (NetworkId::new(NetworkType::Mainnet), 171_205_000),
+            (NetworkId::with_suffix(NetworkType::Testnet, 10), 3_000),
+        ] {
+            let params = Params::from(network);
+            let (lineup, model, _) = request_model(&params, gate - 1, 0).unwrap();
+            assert_eq!(lineup, Lineup::H14);
+            assert!(!is_decision_model(&model));
+            assert!(request_model(&params, gate - 1, 7).is_err());
+
+            let (lineup, model, reward) = request_model(&params, gate, 7).unwrap();
+            assert_eq!(lineup, Lineup::H18);
+            assert_eq!(model, Lineup::H18.tiers()[7].model_id);
+            assert_eq!(reward, 400_000_000);
+            assert!(request_model(&params, gate, 8).is_err());
+        }
+    }
+
+    #[test]
+    fn signs_an_h18_decision_and_decrypts_its_structured_answer() {
+        let input: RequestInput = serde_json::from_value(json!({
+            "tier": 0, "prompt": "", "max_tokens": 0, "max_cost_sompi": 80_000_000,
+            "decision": {"type": "choice", "state": "Unit test", "instructions": "Pick one",
+                "options": [{"key": "first"}, {"key": "second"}]}
+        }))
+        .unwrap();
+        let model = Lineup::H18.tiers()[0].model_id;
+        let prompt = request_prompt(&input, Lineup::H18, &model).unwrap();
+        let decision = DecisionRequest::decode(&prompt).unwrap();
+        assert_eq!(decision.kind, QuestionType::Choice);
+        assert_eq!(decision.options[1].key, "second");
+        assert!(request_prompt(&input, Lineup::H14, &Lineup::H14.tiers()[0].model_id).is_err());
+        let body = DecisionAnswer {
+            positions: vec![12, 19],
+            scores: vec![0.25, 0.75],
+        }
+        .encode();
+        let answer = replay_inference(
+            model,
+            0,
+            50_000_000,
+            &prompt,
+            &body,
+            "KERYX_H18_TEST_VECTOR",
+        );
+        assert_eq!(
+            answer["decision"],
+            json!({
+                "positions": [12, 19], "scores": [0.25, 0.75], "selected_index": 1,
+            })
+        );
+        assert!(answer.get("text").is_none());
     }
 }

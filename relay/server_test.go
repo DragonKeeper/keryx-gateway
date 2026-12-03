@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -15,20 +17,36 @@ import (
 )
 
 type replay struct {
-	txid     string
-	chain    json.RawMessage
-	targets  int
-	tipReads int
+	txid         string
+	chain        json.RawMessage
+	targets      int
+	tipReads     int
+	network      string
+	daa          uint64
+	providersDAA uint64
 }
 
 func (r *replay) call(_ context.Context, method string, params any, result any) error {
+	network, daa := r.network, r.daa
+	if network == "" {
+		network = "mainnet"
+	}
+	if daa == 0 {
+		daa = 153_150_000
+	}
 	switch method {
 	case "getServerInfo":
-		return json.Unmarshal([]byte(`{"networkId":"mainnet","isSynced":true,"virtualDaaScore":153150000}`), result)
+		raw, _ := json.Marshal(nodeInfo{Network: network, Synced: true, DAA: daa})
+		return json.Unmarshal(raw, result)
 	case "getServiceProviders":
-		data := map[string]any{"providers": []map[string]any{
-			{"tier": 0, "modelId": models[0].ID, "escrowPubkey": strings.Repeat("b", 64)},
-			{"tier": 0, "modelId": models[0].ID, "escrowPubkey": strings.Repeat("b", 64)},
+		if r.providersDAA != 0 {
+			daa = r.providersDAA
+		}
+		id := modelsAt(network, daa)[0].ID
+		data := map[string]any{"virtualDaaScore": daa, "providers": []map[string]any{
+			{"tier": 0, "modelId": id, "escrowPubkey": strings.Repeat("b", 64)},
+			{"tier": 0, "modelId": id, "escrowPubkey": strings.Repeat("b", 64)},
+			{"tier": 1, "modelId": id, "escrowPubkey": strings.Repeat("c", 64)},
 		}}
 		raw, _ := json.Marshal(data)
 		return json.Unmarshal(raw, result)
@@ -95,6 +113,11 @@ func TestSubmitRetryAndFetchNativeEncryptedAnswer(t *testing.T) {
 	if first.Code != http.StatusAccepted || !strings.Contains(first.Body.String(), `"state":"broadcast_unconfirmed"`) {
 		t.Fatalf("expected uncertain broadcast, got %d %s", first.Code, first.Body)
 	}
+	rpc.daa = 171_205_000
+	if cutover := submit(fixture.Submit); cutover.Code != http.StatusAccepted || !strings.Contains(cutover.Body.String(), `"state":"broadcast_unconfirmed"`) || rpc.targets != 1 {
+		t.Fatalf("uncertain legacy submission changed at H18: %d %s", cutover.Code, cutover.Body)
+	}
+	rpc.daa = 153_150_000
 	if err := saved.db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -115,6 +138,10 @@ func TestSubmitRetryAndFetchNativeEncryptedAnswer(t *testing.T) {
 	}
 	if rpc.targets != 2 || rpc.tipReads != 1 {
 		t.Fatalf("expected one retry and original cursor, got %d broadcasts and %d tip reads", rpc.targets, rpc.tipReads)
+	}
+	rpc.daa = 171_205_000
+	if reply := submit(fixture.Submit); reply.Code != http.StatusAccepted || rpc.targets != 2 {
+		t.Fatalf("recorded legacy submission changed at H18: %d %s", reply.Code, reply.Body)
 	}
 
 	got := httptest.NewRecorder()
@@ -144,6 +171,111 @@ func TestSubmitRetryAndFetchNativeEncryptedAnswer(t *testing.T) {
 	wrongNetwork := bytes.Replace(fixture.Submit, []byte("mainnet"), []byte("testnet-10"), 1)
 	if res := submit(wrongNetwork); res.Code != http.StatusBadRequest || rpc.targets != 2 {
 		t.Fatalf("unexpected cross-network forwarding: %d %s", res.Code, res.Body)
+	}
+}
+
+func TestModelCatalogSwitchesAtH18(t *testing.T) {
+	for _, test := range []struct {
+		network    string
+		activation uint64
+		gate       uint64
+	}{{"mainnet", 140_115_000, 171_205_000}, {"testnet-10", 1, 3_000}} {
+		t.Run(test.network, func(t *testing.T) {
+			rpc := &replay{network: test.network, daa: test.gate - 1}
+			s := &server{rpc: rpc, network: test.network, activation: test.activation, inFlight: make(chan struct{}, 4)}
+			read := func(wantCount int, wantDAA uint64) []model {
+				t.Helper()
+				reply := httptest.NewRecorder()
+				s.routes().ServeHTTP(reply, httptest.NewRequest("GET", "/v1/models", nil))
+				var catalog struct {
+					Models []model `json:"models"`
+					DAA    uint64  `json:"virtual_daa_score"`
+				}
+				if reply.Code != 200 || json.Unmarshal(reply.Body.Bytes(), &catalog) != nil || len(catalog.Models) != wantCount || catalog.DAA != wantDAA {
+					t.Fatalf("catalog: %d %s", reply.Code, reply.Body)
+				}
+				return catalog.Models
+			}
+			if old := read(5, test.gate-1)[0]; old.Kind != chatModel || old.ID != legacyModels[0].ID || old.EligibleMiners != 1 {
+				t.Fatalf("pre-H18 catalog: %+v", old)
+			}
+			rpc.providersDAA = test.gate // The provider snapshot may cross the gate after getServerInfo.
+			list := read(8, test.gate)
+			costs := []uint64{80_000_000, 130_000_000, 180_000_000, 230_000_000, 280_000_000, 305_000_000, 330_000_000, 430_000_000}
+			for tier, actual := range list {
+				kind := chatModel
+				if tier < 2 {
+					kind = decisionModel
+				}
+				if actual.Tier != tier || actual.Kind != kind || actual.Cost != costs[tier] || actual.Fee != minimumFee {
+					t.Fatalf("H18 tier %d: %+v", tier, actual)
+				}
+			}
+			if list[0].EligibleMiners != 1 || list[1].EligibleMiners != 0 {
+				t.Fatalf("unexpected provider counts: %+v", list)
+			}
+		})
+	}
+}
+
+func TestNativeH18DecisionSubmission(t *testing.T) {
+	raw, err := os.ReadFile("testdata/h18-decision.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Submit    json.RawMessage
+		ID        string
+		Chain     json.RawMessage
+		Encrypted string
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := openRegistry(filepath.Join(t.TempDir(), "relay.db"), "mainnet", 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer registry.db.Close()
+	rpc := &replay{txid: fixture.ID, chain: fixture.Chain, daa: 171_204_999}
+	s := &server{rpc: rpc, network: "mainnet", activation: 140_115_000, registry: registry, inFlight: make(chan struct{}, 4)}
+	api := s.routes()
+	post := func(body []byte) *httptest.ResponseRecorder {
+		reply := httptest.NewRecorder()
+		api.ServeHTTP(reply, httptest.NewRequest("POST", "/v1/requests", bytes.NewReader(body)))
+		return reply
+	}
+	if before := post(fixture.Submit); before.Code != http.StatusConflict || rpc.targets != 0 || rpc.tipReads != 0 {
+		t.Fatalf("pre-H18 decision was not rejected before broadcast: %d %s", before.Code, before.Body)
+	}
+	rpc.daa++
+	var invalid struct {
+		Network     string      `json:"network"`
+		Transaction transaction `json:"transaction"`
+	}
+	if err := json.Unmarshal(fixture.Submit, &invalid); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := hex.DecodeString(invalid.Transaction.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.LittleEndian.PutUint32(payload[32:36], 1)
+	invalid.Transaction.Payload = hex.EncodeToString(payload)
+	bad, _ := json.Marshal(invalid)
+	if res := post(bad); res.Code != http.StatusBadRequest || rpc.targets != 0 {
+		t.Fatalf("decision with a token budget was forwarded: %d %s", res.Code, res.Body)
+	}
+	for _, state := range []string{"broadcast_unconfirmed", "submitted"} {
+		res := post(fixture.Submit)
+		if res.Code != http.StatusAccepted || !strings.Contains(res.Body.String(), `"state":"`+state+`"`) || res.Header().Get("Location") != "/v1/requests/"+fixture.ID {
+			t.Fatalf("submission: %d %s", res.Code, res.Body)
+		}
+	}
+	reply := httptest.NewRecorder()
+	api.ServeHTTP(reply, httptest.NewRequest("GET", "/v1/requests/"+fixture.ID, nil))
+	if reply.Code != 200 || !strings.Contains(reply.Body.String(), fixture.Encrypted) {
+		t.Fatalf("decision response relay: %d %s", reply.Code, reply.Body)
 	}
 }
 

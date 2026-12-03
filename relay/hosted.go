@@ -24,6 +24,7 @@ import (
 )
 
 var hostedBucket = []byte("hosted-tasks-v1")
+var errUnknownRequest = errors.New("unknown request ID")
 
 type account struct {
 	ID             string `json:"id"`
@@ -36,11 +37,47 @@ type account struct {
 }
 
 type askInput struct {
-	Key    string `json:"request_key"`
-	Tier   int    `json:"tier"`
-	Prompt string `json:"prompt"`
-	Tokens int    `json:"max_tokens"`
-	Cap    uint64 `json:"max_cost_sompi"`
+	Key      string         `json:"request_key"`
+	Tier     int            `json:"tier"`
+	Prompt   string         `json:"prompt"`
+	Tokens   int            `json:"max_tokens"`
+	Cap      uint64         `json:"max_cost_sompi"`
+	Decision *decisionInput `json:"decision,omitempty"`
+	ModelID  string         `json:"model_id,omitempty"`
+}
+
+type decisionInput struct {
+	Type         string  `json:"type"`
+	State        *string `json:"state"`
+	Instructions string  `json:"instructions"`
+	Options      []struct {
+		Key         *string `json:"key"`
+		Description string  `json:"description"`
+	} `json:"options"`
+}
+
+func (d decisionInput) validate() error {
+	if d.State == nil || len(d.Options) == 0 || len(d.Options) > 255 {
+		return errors.New("provide a decision state and 1 to 255 options")
+	}
+	if d.Type != "choice" && d.Type != "score" && d.Type != "yes_no" {
+		return errors.New("decision type must be choice, score or yes_no")
+	}
+	// Match the wallet's H18 context check, including the margin for option templates.
+	size := 15 + len(*d.State) + len(d.Instructions)
+	for _, option := range d.Options {
+		if option.Key == nil || (d.Type == "choice" && *option.Key == "") || (d.Type == "score" && option.Description == "") {
+			return errors.New("provide an option key and a description for each score option")
+		}
+		size += 8 + len(*option.Key) + len(option.Description)
+	}
+	if d.Type == "yes_no" && (len(d.Options) != 2 || *d.Options[0].Key != "false" || *d.Options[1].Key != "true") {
+		return errors.New("yes_no options must be ordered false, then true")
+	}
+	if size > 32_768-512 {
+		return errors.New("the decision must fit the model's context")
+	}
+	return nil
 }
 
 type hostedTask struct {
@@ -49,6 +86,7 @@ type hostedTask struct {
 	TransactionID string    `json:"transaction_id"`
 	Cost          uint64    `json:"cost_sompi"`
 	Created       time.Time `json:"created_at"`
+	ModelID       string    `json:"model_id,omitempty"`
 }
 
 type agentCommands interface {
@@ -237,24 +275,12 @@ func (h *hostedService) wallet(a *account) string { return filepath.Join(h.root,
 
 func taskKey(a *account, id string) []byte { return []byte(a.ID + ":" + id) }
 
-func (h *hostedService) reserve(a *account, input askInput, cost uint64) (*hostedTask, error) {
-	raw, _ := json.Marshal(input)
-	fingerprint := sha256.Sum256(raw)
-	id := sha256.Sum256([]byte(a.ID + ":" + input.Key))
-	entry := &hostedTask{ID: hex.EncodeToString(id[:]), Fingerprint: hex.EncodeToString(fingerprint[:]), Cost: cost, Created: time.Now().UTC()}
-	err := h.server.registry.db.Update(func(tx *bolt.Tx) error {
+func (h *hostedService) reserve(a *account, entry *hostedTask) error {
+	return h.server.registry.db.Update(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(hostedBucket)
 		key := taskKey(a, entry.ID)
-		if saved := bucket.Get(key); saved != nil {
-			var previous hostedTask
-			if err := json.Unmarshal(saved, &previous); err != nil {
-				return err
-			}
-			if previous.Fingerprint != entry.Fingerprint {
-				return errors.New("request_key already belongs to a different request")
-			}
-			entry = &previous
-			return nil
+		if bucket.Get(key) != nil {
+			return errors.New("request_key already reserved; retry with the same arguments")
 		}
 		if bucket.Stats().KeyN >= 4096 {
 			return errors.New("hosted request registry is full")
@@ -263,7 +289,7 @@ func (h *hostedService) reserve(a *account, input askInput, cost uint64) (*hoste
 		if err != nil {
 			return err
 		}
-		if cost > a.MaxDaily || used > a.MaxDaily-cost {
+		if entry.Cost > a.MaxDaily || used > a.MaxDaily-entry.Cost {
 			return errors.New("the daily spending limit is reached")
 		}
 		encoded, err := json.Marshal(entry)
@@ -272,7 +298,6 @@ func (h *hostedService) reserve(a *account, input askInput, cost uint64) (*hoste
 		}
 		return bucket.Put(key, encoded)
 	})
-	return entry, err
 }
 
 func dailyUsage(bucket *bolt.Bucket, a *account, now time.Time) (uint64, error) {
@@ -296,17 +321,20 @@ func dailyUsage(bucket *bolt.Bucket, a *account, now time.Time) (uint64, error) 
 
 func (h *hostedService) getTask(a *account, id string) (*hostedTask, error) {
 	if !hashText(id) {
-		return nil, errors.New("unknown request ID")
+		return nil, errUnknownRequest
 	}
 	var task hostedTask
 	err := h.server.registry.db.View(func(tx *bolt.Tx) error {
 		value := tx.Bucket(hostedBucket).Get(taskKey(a, id))
 		if value == nil {
-			return errors.New("unknown request ID")
+			return errUnknownRequest
 		}
 		return json.Unmarshal(value, &task)
 	})
-	return &task, err
+	if err != nil {
+		return nil, err
+	}
+	return &task, nil
 }
 
 func (h *hostedService) saveTask(a *account, task *hostedTask) error {
@@ -320,15 +348,26 @@ func (h *hostedService) saveTask(a *account, task *hostedTask) error {
 }
 
 func (h *hostedService) ask(ctx context.Context, a *account, input askInput) (any, error) {
-	if input.Tokens == 0 {
-		input.Tokens = 256
+	if input.Tier < 0 || input.Tier >= len(h18Models) || len(input.Key) < 1 || len(input.Key) > 128 {
+		return nil, errors.New("provide a request_key and tier 0 to 7")
 	}
-	if input.Tier < 0 || input.Tier >= len(models) || strings.TrimSpace(input.Prompt) == "" || len(input.Prompt) > 65536 || input.Tokens < 1 || input.Tokens > 4096 || len(input.Key) < 1 || len(input.Key) > 128 {
-		return nil, errors.New("provide a request_key, prompt, tier 0 to 4 and max_tokens 1 to 4096")
+	if input.ModelID != "" && !hashText(input.ModelID) {
+		return nil, errors.New("model_id must be the lowercase hash from the model catalog")
 	}
-	cost := models[input.Tier].Reward + minimumFee
-	if input.Cap < cost || cost > a.MaxRequest {
-		return nil, errors.New("the request exceeds its spending limit")
+	if input.Decision == nil {
+		if input.Tokens == 0 {
+			input.Tokens = 256
+		}
+		if strings.TrimSpace(input.Prompt) == "" || len(input.Prompt) > 65536 || input.Tokens < 1 || input.Tokens > 4096 {
+			return nil, errors.New("chat requires a prompt and max_tokens 1 to 4096")
+		}
+	} else {
+		if input.Prompt != "" || input.Tokens != 0 {
+			return nil, errors.New("decisions do not take a chat prompt or a positive token budget")
+		}
+		if err := input.Decision.validate(); err != nil {
+			return nil, err
+		}
 	}
 	// Serialize wallet access and task transitions for this account.
 	guard := h.accountLock(a)
@@ -336,24 +375,70 @@ func (h *hostedService) ask(ctx context.Context, a *account, input askInput) (an
 		return nil, errors.New("another request uses this account; retry with the same request_key")
 	}
 	defer guard.Unlock()
-	task, err := h.reserve(a, input, cost)
-	if err != nil {
+	raw, _ := json.Marshal(input)
+	digest := sha256.Sum256(raw)
+	fingerprint := hex.EncodeToString(digest[:])
+	key := sha256.Sum256([]byte(a.ID + ":" + input.Key))
+	id := hex.EncodeToString(key[:])
+	task, err := h.getTask(a, id)
+	if err != nil && !errors.Is(err, errUnknownRequest) {
 		return nil, err
 	}
+	if task == nil {
+		info, err := h.server.info(ctx)
+		if err != nil || !info.Synced || info.DAA < h.server.activation {
+			return nil, errors.New("the node must be synced past the inference activation")
+		}
+		list := modelsAt(info.Network, info.DAA)
+		if input.Tier >= len(list) {
+			return nil, errors.New("tier is outside the active model lineup")
+		}
+		selected := list[input.Tier]
+		if input.ModelID != "" && input.ModelID != selected.ID {
+			return nil, errors.New("model_id is not active at this tier; refresh the model catalog")
+		}
+		if (selected.Kind == decisionModel) != (input.Decision != nil) {
+			return nil, fmt.Errorf("this tier requires a %s request", selected.Kind)
+		}
+		cost := selected.Reward + minimumFee
+		if input.Cap < cost || cost > a.MaxRequest {
+			return nil, errors.New("the request exceeds its spending limit")
+		}
+		task = &hostedTask{ID: id, Fingerprint: fingerprint, Cost: cost, Created: time.Now().UTC(), ModelID: selected.ID}
+		if err := h.reserve(a, task); err != nil {
+			return nil, err
+		}
+	} else if task.Fingerprint != fingerprint {
+		return nil, errors.New("request_key already belongs to a different request")
+	} else if input.Cap < task.Cost || task.Cost > a.MaxRequest {
+		return nil, errors.New("the request exceeds its spending limit")
+	}
 	if task.TransactionID == "" {
-		preparedInput, _ := json.Marshal(map[string]any{"tier": input.Tier, "prompt": input.Prompt, "max_tokens": input.Tokens, "max_cost_sompi": cost})
-		raw, err := h.agent.run(ctx, h.wallet(a), []string{"prepare-job", task.ID}, preparedInput)
+		modelID := task.ModelID
+		if modelID == "" {
+			// Older reservations always used the pre-H18 model at this tier.
+			if input.Tier >= len(legacyModels) {
+				return nil, errors.New("saved request has an invalid legacy tier")
+			}
+			modelID = legacyModels[input.Tier].ID
+		}
+		prepared := map[string]any{"tier": input.Tier, "prompt": input.Prompt, "max_tokens": input.Tokens, "max_cost_sompi": task.Cost}
+		if input.Decision != nil {
+			prepared["decision"] = input.Decision
+		}
+		preparedInput, _ := json.Marshal(prepared)
+		raw, err := h.agent.run(ctx, h.wallet(a), []string{"prepare-job", task.ID, modelID}, preparedInput)
 		if err != nil {
 			return nil, err
 		}
-		var prepared struct {
+		var receipt struct {
 			ID   string `json:"transaction_id"`
 			Cost uint64 `json:"cost_sompi"`
 		}
-		if json.Unmarshal(raw, &prepared) != nil || !hashText(prepared.ID) || prepared.Cost != cost {
+		if json.Unmarshal(raw, &receipt) != nil || !hashText(receipt.ID) || receipt.Cost != task.Cost {
 			return nil, errors.New("wallet returned an unexpected signed request")
 		}
-		task.TransactionID = prepared.ID
+		task.TransactionID = receipt.ID
 		if err := h.saveTask(a, task); err != nil {
 			return nil, err
 		}
@@ -365,6 +450,9 @@ func (h *hostedService) ask(ctx context.Context, a *account, input askInput) (an
 	r, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://relay/v1/requests", bytes.NewReader(public))
 	response := &internalResponse{header: make(http.Header)}
 	h.server.submit(response, r)
+	if response.status == http.StatusConflict {
+		return nil, errors.New("the original model is no longer active; check the original request's status")
+	}
 	if response.status != http.StatusAccepted {
 		return nil, errors.New("the node has not accepted the request; retry with the same request_key")
 	}
@@ -391,7 +479,7 @@ func (h *hostedService) result(ctx context.Context, a *account, id string) (any,
 		return nil, err
 	}
 	if task.TransactionID == "" {
-		return map[string]any{"request_id": id, "state": "preparing", "retry": "retry keryx_ask with the original request_key and prompt"}, nil
+		return map[string]any{"request_id": id, "state": "preparing", "retry": "retry keryx_ask with the original request_key and arguments"}, nil
 	}
 	r, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://relay/v1/requests/"+task.TransactionID, nil)
 	r.SetPathValue("id", task.TransactionID)

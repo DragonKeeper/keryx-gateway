@@ -23,7 +23,7 @@ type mcpTool struct {
 	Annotations map[string]bool `json:"annotations"`
 }
 
-func objectSchema(properties map[string]any, required ...string) any {
+func objectSchema(properties map[string]any, required ...string) map[string]any {
 	if required == nil {
 		required = []string{}
 	}
@@ -32,16 +32,34 @@ func objectSchema(properties map[string]any, required ...string) any {
 
 func toolCatalog() []mcpTool {
 	read := map[string]bool{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}
+	option := objectSchema(map[string]any{
+		"key":         map[string]any{"type": "string"},
+		"description": map[string]any{"type": "string", "description": "Required for score options."},
+	}, "key")
+	decision := objectSchema(map[string]any{
+		"type":         map[string]any{"type": "string", "enum": []string{"choice", "score", "yes_no"}},
+		"state":        map[string]any{"type": "string"},
+		"instructions": map[string]any{"type": "string"},
+		"options": map[string]any{"type": "array", "minItems": 1, "maxItems": 255, "items": option,
+			"description": "Options in result order. For yes_no use false followed by true."},
+	}, "type", "state", "options")
+	ask := objectSchema(map[string]any{
+		"request_key":    map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
+		"tier":           map[string]any{"type": "integer", "minimum": 0, "maximum": 7},
+		"model_id":       map[string]any{"type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Expected model ID from keryx_models."},
+		"prompt":         map[string]any{"type": "string", "minLength": 1, "maxLength": 65536},
+		"max_tokens":     map[string]any{"type": "integer", "minimum": 0, "maximum": 4096, "description": "Chat defaults to 256. Decisions use zero."},
+		"decision":       decision,
+		"max_cost_sompi": map[string]any{"type": "integer", "minimum": 1},
+	}, "request_key", "tier", "max_cost_sompi")
+	ask["oneOf"] = []any{
+		map[string]any{"required": []string{"prompt"}, "not": map[string]any{"required": []string{"decision"}}},
+		map[string]any{"required": []string{"decision"}, "not": map[string]any{"required": []string{"prompt"}}, "properties": map[string]any{"max_tokens": map[string]any{"const": 0}}},
+	}
 	return []mcpTool{
 		{Name: "keryx_models", Description: "List Keryx inference models, current eligible miners and minimum request costs. One KRX is 100000000 sompi.", InputSchema: objectSchema(map[string]any{}), Annotations: read},
 		{Name: "keryx_account", Description: "Read this API key's funding address, request limits and today's reserved spend. This dedicated Keryx wallet is managed by the service operator.", InputSchema: objectSchema(map[string]any{}), Annotations: read},
-		{Name: "keryx_ask", Description: "Submit a paid inference request to Keryx. Prompt plaintext is processed by this hosted service. Supply a stable unique request_key and spending cap in sompi. Retry the SAME key and arguments after a timeout to reuse the same transaction. Returns request_id for keryx_result.", InputSchema: objectSchema(map[string]any{
-			"request_key":    map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
-			"tier":           map[string]any{"type": "integer", "minimum": 0, "maximum": 4},
-			"prompt":         map[string]any{"type": "string", "minLength": 1, "maxLength": 65536},
-			"max_tokens":     map[string]any{"type": "integer", "minimum": 1, "maximum": 4096, "default": 256},
-			"max_cost_sompi": map[string]any{"type": "integer", "minimum": 1},
-		}, "request_key", "tier", "prompt", "max_cost_sompi"), Annotations: map[string]bool{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}},
+		{Name: "keryx_ask", Description: "Submit a paid chat or decision request to Keryx. This hosted service processes the plaintext. Check keryx_models for the active tier and model ID. Supply a stable request_key and spending cap in sompi. Retry with the same key and arguments to reuse the transaction. Returns request_id for keryx_result.", InputSchema: ask, Annotations: map[string]bool{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true}},
 		{Name: "keryx_result", Description: "Get a Keryx request's status and any decrypted answer for this account. Poll no faster than every three seconds. Request ID comes from keryx_ask.", InputSchema: objectSchema(map[string]any{"request_id": map[string]any{"type": "string", "pattern": "^[a-f0-9]{64}$"}}, "request_id"), Annotations: read},
 	}
 }
@@ -226,7 +244,7 @@ func (h *hostedService) restAsk(w http.ResponseWriter, r *http.Request, a *accou
 	var input askInput
 	r.Body = http.MaxBytesReader(w, r.Body, 300<<10)
 	if err := readObject(r, &input); err != nil {
-		problem(w, 400, "invalid_request", "Provide JSON with prompt, tier, request_key and max_cost_sompi.")
+		problem(w, 400, "invalid_request", "Provide JSON with a prompt or decision, tier, request_key and max_cost_sompi.")
 		return
 	}
 	value, err := h.ask(r.Context(), a, input)

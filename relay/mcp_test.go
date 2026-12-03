@@ -20,11 +20,23 @@ type hostedWalletReplay struct {
 	public    json.RawMessage
 	generated map[string]bool
 	lost      bool
+	decision  bool
 }
 
-func (wallet *hostedWalletReplay) run(_ context.Context, _ string, args []string, _ []byte) ([]byte, error) {
+func (wallet *hostedWalletReplay) run(_ context.Context, _ string, args []string, raw []byte) ([]byte, error) {
 	switch args[0] {
 	case "prepare-job":
+		expected := legacyModels[0].ID
+		if wallet.decision {
+			expected = h18Models[0].ID
+		}
+		var input struct {
+			Decision *decisionInput `json:"decision"`
+			Tokens   int            `json:"max_tokens"`
+		}
+		if len(args) != 3 || args[2] != expected || json.Unmarshal(raw, &input) != nil || (input.Decision != nil) != wallet.decision || (input.Tokens == 0) != wallet.decision {
+			return nil, errors.New("wallet did not receive the expected model and request kind")
+		}
 		if wallet.generated == nil {
 			wallet.generated = map[string]bool{}
 		}
@@ -37,9 +49,75 @@ func (wallet *hostedWalletReplay) run(_ context.Context, _ string, args []string
 	case "export":
 		return wallet.public, nil
 	case "decode":
+		if wallet.decision {
+			return json.Marshal(map[string]any{"transaction_id": wallet.id, "state": "answered", "answer": map[string]any{"decision": map[string]any{"selected_index": 1}}})
+		}
 		return json.Marshal(map[string]any{"transaction_id": wallet.id, "state": "answered", "answer": map[string]string{"text": "Replayed Keryx answer"}})
 	}
 	return nil, errors.New("unexpected wallet operation")
+}
+
+func TestHostedH18DecisionREST(t *testing.T) {
+	raw, err := os.ReadFile("testdata/h18-decision.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Submit json.RawMessage
+		ID     string
+		Chain  json.RawMessage
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	registry, err := openRegistry(filepath.Join(root, "relay.db"), "mainnet", 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer registry.db.Close()
+	rpc := &replay{txid: fixture.ID, chain: fixture.Chain, targets: 1, daa: 171_205_000}
+	s := &server{rpc: rpc, network: "mainnet", activation: 140_115_000, registry: registry, inFlight: make(chan struct{}, 4)}
+	h, err := newHosted(s, root, "unused-test-binary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wallet := &hostedWalletReplay{id: fixture.ID, public: fixture.Submit, decision: true}
+	h.agent, s.hosted = wallet, h
+	token := "kx_alice_" + strings.Repeat("1", 64)
+	digest := sha256.Sum256([]byte(token))
+	a := account{ID: "alice", Network: "mainnet", TokenHash: hex.EncodeToString(digest[:]), FundingAddress: "keryx:test-fixture", MaxRequest: 80_000_000, MaxDaily: 80_000_000}
+	data, _ := json.Marshal(a)
+	if err := os.WriteFile(filepath.Join(root, "accounts", "alice.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	api := s.routes()
+	call := func(method, suffix, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, "/v1/agent/requests"+suffix, strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+token)
+		reply := httptest.NewRecorder()
+		api.ServeHTTP(reply, request)
+		return reply
+	}
+	body := `{"request_key":"case-1","tier":0,"max_cost_sompi":80000000,"decision":{"type":"choice","state":"Case","options":[{"key":"one"},{"key":"two"}]},"model_id":"`
+	if bad := call("POST", "", body+legacyModels[0].ID+`"}`); !strings.Contains(bad.Body.String(), "model_id is not active") || len(wallet.generated) != 0 {
+		t.Fatalf("stale model selection: %d %s", bad.Code, bad.Body)
+	}
+	body += h18Models[0].ID + `"}`
+	if lost := call("POST", "", body); lost.Code == http.StatusAccepted || len(wallet.generated) != 1 {
+		t.Fatalf("expected interruption after preparation: %d %s", lost.Code, lost.Body)
+	}
+	accepted := call("POST", "", body)
+	var task struct {
+		ID string `json:"request_id"`
+	}
+	if accepted.Code != http.StatusAccepted || json.Unmarshal(accepted.Body.Bytes(), &task) != nil || !hashText(task.ID) || len(wallet.generated) != 1 || rpc.targets != 2 {
+		t.Fatalf("retry: %d %s", accepted.Code, accepted.Body)
+	}
+	result := call("GET", "/"+task.ID, "")
+	if result.Code != http.StatusOK || !strings.Contains(result.Body.String(), `"selected_index":1`) {
+		t.Fatalf("decision result: %d %s", result.Code, result.Body)
+	}
 }
 
 func TestHostedMCPAccountRetryAndIsolation(t *testing.T) {
@@ -108,6 +186,16 @@ func TestHostedMCPAccountRetryAndIsolation(t *testing.T) {
 	res = call(tokens["alice"], "tools/call", request)
 	if !strings.Contains(res.Body.String(), `"isError":true`) {
 		t.Fatalf("expected saved preparation interruption: %s", res.Body)
+	}
+	// Simulate a reservation created by the original release, which had no model_id field.
+	key := sha256.Sum256([]byte("alice:same-question"))
+	saved, err := h.getTask(&account{ID: "alice"}, hex.EncodeToString(key[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.ModelID = ""
+	if err := h.saveTask(&account{ID: "alice"}, saved); err != nil {
+		t.Fatal(err)
 	}
 	// A reconnect reuses the task, wallet preparation key and spending reservation.
 	h2, err := newHosted(s, root, "unused-test-binary")

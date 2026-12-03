@@ -30,7 +30,7 @@ On Linux x86-64, run `sh ./build-linux.sh` from the repository root. The relay a
 
 ## Start the API server
 
-The server defaults to mainnet. Use a synced Keryx node that listens for JSON wRPC on `127.0.0.1:24110`. Add `--rpclisten-json=127.0.0.1:24110` to the node's startup command if you need to enable that listener. The API server listens for HTTP on `127.0.0.1:8787`. When using the supplied Caddy proxy, set `KERYX_TRUST_CADDY=1`.
+The server defaults to mainnet. Use a synced Keryx node running `v1.6.9-PoM` that listens for JSON wRPC on `127.0.0.1:24110`. Add `--rpclisten-json=127.0.0.1:24110` to the node's startup command if you need to enable that listener. The API server listens for HTTP on `127.0.0.1:8787`. When using the supplied Caddy proxy, set `KERYX_TRUST_CADDY=1`.
 
 **Windows PowerShell**
 
@@ -47,6 +47,8 @@ KERYX_TRUST_CADDY=1 ./bin/linux-amd64/keryx-agent-api
 ```
 
 Check the model catalog with `curl.exe http://127.0.0.1:8787/v1/models` on Windows or `curl http://127.0.0.1:8787/v1/models` on Linux.
+
+The relay and wallet select the lineup by the node's virtual DAA score. H18 activates at 171,205,000 on mainnet and 3,000 on testnet-10. The five earlier models are available before activation. At activation the catalog switches to eight H18 models. Tiers 0 and 1 handle typed decisions, and tiers 2 through 7 handle chat. The `kind` field identifies the request type for each model.
 
 | Server variable | Default and usage |
 | --- | --- |
@@ -99,7 +101,7 @@ $agent = '.\bin\windows-amd64\keryx-agent.exe'
 
 $promptFile = Join-Path $PWD 'prompt.txt'
 [IO.File]::WriteAllText($promptFile, 'Explain the role of Proof-of-Model in two sentences.', [Text.UTF8Encoding]::new($false))
-$job = & $agent prepare 0 prompt.txt 80000000 128 | ConvertFrom-Json
+$job = & $agent prepare 2 prompt.txt 180000000 128 | ConvertFrom-Json
 & $agent submit $job.transaction_id
 & $agent result $job.transaction_id
 ```
@@ -112,12 +114,14 @@ agent=./agent/target/release/keryx-agent
 "$agent" init
 
 printf '%s\n' 'Explain the role of Proof-of-Model in two sentences.' > prompt.txt
-"$agent" prepare 0 prompt.txt 80000000 128
+"$agent" prepare 2 prompt.txt 180000000 128
 "$agent" submit TRANSACTION_ID
 "$agent" result TRANSACTION_ID
 ```
 
-In the Linux commands, replace `TRANSACTION_ID` with the ID returned by `prepare`. The example sets a maximum cost of 80,000,000 sompi, or 0.8 KRX. The `prepare` command encrypts, signs, and saves the transaction locally. The `submit` command broadcasts it. The `result` command displays the decrypted response once available. If the submission outcome is uncertain, retry `submit` with the **same transaction ID** to reuse the signed transaction.
+In the Linux commands, replace `TRANSACTION_ID` with the ID returned by `prepare`. The example sets a maximum cost of 180,000,000 sompi, or 1.8 KRX. The `prepare` command encrypts, signs, and saves the transaction locally. The `submit` command broadcasts it. The `result` command displays the decrypted response once available. If the submission outcome is uncertain, retry `submit` with the **same transaction ID** to reuse the signed transaction.
+
+For an H18 decision, save the `decision` object from [the hosted API example](MCP.md#decisions-on-h18) to `decision.json` and run `keryx-agent prepare-decision 0 decision.json 80000000`. Use the same `submit` and `result` commands. The result gives `answer.decision.selected_index`, `positions`, and `scores` in option order. Select the option using its zero-based index.
 
 HTTP integrations can run `keryx-agent export TRANSACTION_ID` and POST the resulting JSON to `/v1/requests`. The export contains the network and the transaction. It can be broadcast as-is, and the local request state provides the keys needed for decryption.
 
@@ -145,7 +149,7 @@ go test -mod=readonly ./...
 go build -mod=readonly -trimpath .
 ```
 
-The wallet component builds on Windows and Linux with Rust 1.96 or later. It uses the Keryx `v1.6.7-PoM` libraries and downloads dependencies from GitHub and crates.io.
+The wallet component builds on Windows and Linux with Rust 1.96 or later. It uses the Keryx `v1.6.9-PoM` libraries and downloads dependencies from GitHub and crates.io.
 
 ```text
 cd agent
@@ -153,7 +157,7 @@ cargo build --locked --release
 cargo test --locked
 ```
 
-The relay and wallet component passed their builds and tests on Windows and Ubuntu. The inference submission and result tests use simulated data. A live request with a funded account and an active miner still needs to be validated. [Windows and Ubuntu test results](https://github.com/izzback831-cell/keryx-agent-api/actions/runs/45592585847)
+The inference tests use synthetic requests, responses, and node replies. A live request with a funded account and an active miner still needs to be validated.
 
 - [Keryx inference protocol and encryption](https://keryx-labs.com/whitepaper)
-- [Keryx node version used as the protocol reference](https://github.com/Keryx-Labs/keryx-node/releases/tag/v1.6.8-PoM)
+- [Keryx node release used as the H18 protocol reference](https://github.com/Keryx-Labs/keryx-node/releases/tag/v1.6.9-PoM)

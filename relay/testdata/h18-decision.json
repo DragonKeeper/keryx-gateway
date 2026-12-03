@@ -1,0 +1,67 @@
+{
+  "answer_id": "0303030303030303030303030303030303030303030303030303030303030303",
+  "chain": {
+    "addedChainBlockHashes": [
+      "0202020202020202020202020202020202020202020202020202020202020202"
+    ],
+    "chainBlockAcceptedTransactions": [
+      {
+        "acceptedTransactions": [
+          {
+            "subnetworkId": "0300000000000000000000000000000000000000",
+            "verboseData": {
+              "transactionId": "4a1a6ad420959f4997c6d12da3b5eb118d95476063e8c7a9a629b9a3d07ba532"
+            }
+          },
+          {
+            "payload": "4a1a6ad420959f4997c6d12da3b5eb118d95476063e8c7a9a629b9a3d07ba53200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008036000000004b58500136ebbe8c35e04288782779bea8492129cd8a9386e3af2c0baec4fce608c671d475ba938a3a1bcf9d9b24ea7e0f2878a1bd",
+            "subnetworkId": "0400000000000000000000000000000000000000",
+            "verboseData": {
+              "transactionId": "0303030303030303030303030303030303030303030303030303030303030303"
+            }
+          }
+        ]
+      }
+    ],
+    "removedChainBlockHashes": []
+  },
+  "encrypted": "004b58500136ebbe8c35e04288782779bea8492129cd8a9386e3af2c0baec4fce608c671d475ba938a3a1bcf9d9b24ea7e0f2878a1bd",
+  "escrow": "989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f",
+  "id": "4a1a6ad420959f4997c6d12da3b5eb118d95476063e8c7a9a629b9a3d07ba532",
+  "submit": {
+    "network": "mainnet",
+    "transaction": {
+      "gas": 0,
+      "inputs": [
+        {
+          "previousOutpoint": {
+            "index": 7,
+            "transactionId": "0101010101010101010101010101010101010101010101010101010101010101"
+          },
+          "sequence": 0,
+          "sigOpCount": 1,
+          "signatureScript": "41a4b9319298296440942da5e4841e8f6ad3fdea0b26f73fba41814059122e694e304b7a3610aea1ef3f79f9788a414abc301dfd6e0903769e7bcb0101e2d3c90601",
+          "verboseData": null
+        }
+      ],
+      "lockTime": 0,
+      "mass": 0,
+      "outputs": [
+        {
+          "scriptPublicKey": "000020f006a18d5653c4edf5391ff23a61f03ff83d237e880ee61187fa9f379a028e0aac",
+          "value": 100000000,
+          "verboseData": null
+        },
+        {
+          "scriptPublicKey": "00006a0761697661756c74",
+          "value": 50000000,
+          "verboseData": null
+        }
+      ],
+      "payload": "d32575e61af49d71fa6c310f6d6befe1fe4ba9e384bc03a16181940e5ceb52510000000080f0fa020000000080c3c90100000000004b58500102eeeb0813741a0255a9bbbec8af0b41d9cb2236a86e4eca637ff4160488a8d09d9e5da3bc763db19af9b4585c01989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6fe4aeef9043ef59cb5674734152f6ac96203fe8a54d9c87c8f48a7b886d146b6ee736aa8bf9c0d5de407a26d6a700476a846f4a10183d4257dc43c4b059c687e2e6722fe06ded7cb17f1026b31514e03baa4d51eedbaf14a462c2ed2544d82891963d06796a6b7da0b2990d7b4c5558d68194a4",
+      "subnetworkId": "0300000000000000000000000000000000000000",
+      "verboseData": null,
+      "version": 0
+    }
+  }
+}

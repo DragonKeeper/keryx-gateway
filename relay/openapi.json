@@ -169,7 +169,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/HostedResult"
                 }
               }
             }
@@ -271,6 +271,10 @@
                 },
                 "model_id": {
                   "$ref": "#/components/schemas/Hash"
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": ["chat", "decision"]
                 },
                 "eligible_miners": {
                   "type": "integer"
@@ -414,8 +418,15 @@
         "required": [
           "request_key",
           "tier",
-          "prompt",
           "max_cost_sompi"
+        ],
+        "oneOf": [
+          { "required": ["prompt"], "not": { "required": ["decision"] } },
+          {
+            "required": ["decision"],
+            "not": { "required": ["prompt"] },
+            "properties": { "max_tokens": { "const": 0 } }
+          }
         ],
         "properties": {
           "request_key": {
@@ -426,7 +437,11 @@
           "tier": {
             "type": "integer",
             "minimum": 0,
-            "maximum": 4
+            "maximum": 7
+          },
+          "model_id": {
+            "$ref": "#/components/schemas/Hash",
+            "description": "Expected model ID at this tier, from the active model catalog."
           },
           "prompt": {
             "type": "string",
@@ -435,13 +450,66 @@
           },
           "max_tokens": {
             "type": "integer",
-            "minimum": 1,
+            "minimum": 0,
             "maximum": 4096,
-            "default": 256
+            "description": "Chat defaults to 256. Decisions use zero."
+          },
+          "decision": {
+            "$ref": "#/components/schemas/DecisionInput"
           },
           "max_cost_sompi": {
             "type": "integer",
             "minimum": 1
+          }
+        }
+      },
+      "DecisionInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "state", "options"],
+        "properties": {
+          "type": { "type": "string", "enum": ["choice", "score", "yes_no"] },
+          "state": { "type": "string" },
+          "instructions": { "type": "string" },
+          "options": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 255,
+            "description": "Options in result order. For yes_no use false followed by true.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key"],
+              "properties": {
+                "key": { "type": "string" },
+                "description": { "type": "string", "description": "Required for score options." }
+              }
+            }
+          }
+        }
+      },
+      "HostedResult": {
+        "type": "object",
+        "properties": {
+          "request_id": { "$ref": "#/components/schemas/Hash" },
+          "transaction_id": { "$ref": "#/components/schemas/Hash" },
+          "state": { "type": "string" },
+          "answer": {
+            "type": ["object", "null"],
+            "properties": {
+              "text": { "type": "string" },
+              "transaction_id": { "$ref": "#/components/schemas/Hash" },
+              "accepting_block": { "$ref": "#/components/schemas/Hash" },
+              "decision": {
+                "type": "object",
+                "required": ["selected_index", "positions", "scores"],
+                "properties": {
+                  "selected_index": { "type": "integer", "minimum": 0 },
+                  "positions": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+                  "scores": { "type": "array", "items": { "type": "number" } }
+                }
+              }
+            }
           }
         }
       }
