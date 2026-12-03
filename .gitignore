@@ -1,6 +1,7 @@
 /bin/
 /dist/
 /agent/target/
+/examples/elizaos/node_modules/
 /relay/keryx-agent-api
 /relay/keryx-agent-api.exe
 /keryx-relay-*/

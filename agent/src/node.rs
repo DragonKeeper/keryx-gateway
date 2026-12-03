@@ -199,7 +199,11 @@ impl Node {
     }
 }
 
-fn request_model(params: &Params, daa: u64, tier: u8) -> Result<(Lineup, [u8; 32], u64)> {
+pub(crate) fn request_model(
+    params: &Params,
+    daa: u64,
+    tier: u8,
+) -> Result<(Lineup, [u8; 32], u64)> {
     let lineup = Lineup::at(params.h18_activation, daa);
     let tiers = lineup.tiers();
     let model = tiers

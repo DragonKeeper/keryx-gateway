@@ -3,9 +3,11 @@ name = "keryx-agent"
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
+default-run = "keryx-agent"
 
 [dependencies]
 anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 hex = "0.4"
 keryx-addresses = { git = "https://github.com/Keryx-Labs/keryx-node.git", tag = "v1.6.9-PoM" }
 keryx-consensus-core = { git = "https://github.com/Keryx-Labs/keryx-node.git", tag = "v1.6.9-PoM" }
@@ -19,9 +21,14 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+subtle = "2"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 zeroize = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio-tungstenite = "0.23"
 
 [profile.dev]
 debug = 0
