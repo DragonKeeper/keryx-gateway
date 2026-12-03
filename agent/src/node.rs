@@ -21,8 +21,8 @@ use keryx_inference::{
     INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE, seal_request,
 };
 use keryx_rpc_core::{
-    GetServerInfoResponse, GetServiceProvidersResponse, RpcHash, RpcResult,
-    RpcUtxosByAddressesEntry,
+    GetBlocksResponse, GetServerInfoResponse, GetServiceProvidersResponse, RpcHash, RpcResult,
+    RpcTransaction, RpcUtxosByAddressesEntry,
 };
 use keryx_txscript::pay_to_address_script;
 use keryx_wrpc_client::prelude::{
@@ -157,6 +157,42 @@ impl Node {
             prepare_key: None,
             prepare_fingerprint: None,
         })
+    }
+
+    /// Virtual DAA score and, per tier of the active lineup, the model, reward floor and eligible miners.
+    pub(crate) async fn catalog(&self) -> Result<(u64, Vec<(u8, [u8; 32], u64, u32)>)> {
+        let info = call(self.rpc.get_server_info()).await?;
+        ensure!(
+            info.network_id == self.network && info.is_synced,
+            "the trusted node must be synchronized on this network"
+        );
+        let providers = call(self.rpc.get_service_providers(None)).await?;
+        let params = Params::from(self.network);
+        let daa = providers.virtual_daa_score;
+        let count = Lineup::at(params.h18_activation, daa).tiers().len();
+        let mut tiers = Vec::with_capacity(count);
+        for tier in 0..count as u8 {
+            let (_, model, reward) = request_model(&params, daa, tier)?;
+            let miners = escrow_keys(&providers, tier, &model).len() as u32;
+            tiers.push((tier, model, reward, miners));
+        }
+        Ok((daa, tiers))
+    }
+
+    /// Current sink of the node.
+    pub(crate) async fn sink(&self) -> Result<RpcHash> {
+        Ok(call(self.rpc.get_sink()).await?.sink)
+    }
+
+    /// Broadcasts a signed transaction.
+    pub(crate) async fn submit(&self, transaction: &RpcTransaction) -> Result<()> {
+        call(self.rpc.submit_transaction(transaction.clone(), false)).await?;
+        Ok(())
+    }
+
+    /// Blocks with their transactions from `low` onward, in DAG order.
+    pub(crate) async fn blocks_from(&self, low: RpcHash) -> Result<GetBlocksResponse> {
+        call(self.rpc.get_blocks(Some(low), true, true)).await
     }
 
     async fn select_inputs(

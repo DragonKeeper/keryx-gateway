@@ -196,9 +196,14 @@ async fn prepares_and_decrypts_a_native_h18_request_and_reuses_it_after_restart(
         rpc_url: rpc_url.clone(),
         encoding: WrpcEncoding::SerdeJson,
     };
-    let first = NativeBackend::connect(config(), relay_url.clone(), Duration::from_secs(8))
-        .await
-        .unwrap();
+    let first = NativeBackend::connect(
+        config(),
+        Some(relay_url.clone()),
+        Duration::from_secs(8),
+        None,
+    )
+    .await
+    .unwrap();
     let cap_error = first
         .complete(input(PROMPT, COST - 1), "low-cap")
         .await
@@ -213,7 +218,7 @@ async fn prepares_and_decrypts_a_native_h18_request_and_reuses_it_after_restart(
     assert_eq!(paid.receipt.cost_sompi, COST);
     drop(first);
 
-    let second = NativeBackend::connect(config(), relay_url, Duration::from_secs(8))
+    let second = NativeBackend::connect(config(), Some(relay_url), Duration::from_secs(8), None)
         .await
         .unwrap();
     let resumed = second

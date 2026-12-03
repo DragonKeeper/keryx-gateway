@@ -156,7 +156,7 @@ async fn chat_completion<B: Backend>(
             "Expected a JSON chat request with text messages.",
         )
     })?;
-    let (model, input) = request.into_input(gateway.max_cost)?;
+    let (model, input, stream) = request.into_input(gateway.max_cost)?;
     let key = request_key(&headers)?;
     let _permit = gateway.in_flight.try_acquire().map_err(|_| {
         ApiError::new(
@@ -179,19 +179,40 @@ async fn chat_completion<B: Backend>(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let mut response = Json(json!({
-        "id": format!("chatcmpl-{}", completion.receipt.request_transaction_id),
-        "object": "chat.completion",
-        "created": created,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "message": { "role": "assistant", "content": completion.text },
-            "finish_reason": "stop",
-        }],
-        "keryx": completion.receipt,
-    }))
-    .into_response();
+    let id = format!("chatcmpl-{}", completion.receipt.request_transaction_id);
+    let mut response = if stream {
+        // Keryx answers in one piece: the stream carries the whole answer in a single chunk.
+        let chunk = |delta: serde_json::Value, finish: serde_json::Value| {
+            json!({
+                "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+                "keryx": completion.receipt,
+            })
+        };
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            chunk(
+                json!({ "role": "assistant", "content": completion.text }),
+                serde_json::Value::Null
+            ),
+            chunk(json!({}), json!("stop")),
+        );
+        ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+    } else {
+        Json(json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": completion.text },
+                "finish_reason": "stop",
+            }],
+            "keryx": completion.receipt,
+        }))
+        .into_response()
+    };
     add_request_headers(
         response.headers_mut(),
         Some(&key),
@@ -319,7 +340,7 @@ pub async fn run_gateway() -> anyhow::Result<()> {
     match env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
             println!(
-                "keryx-gateway serves text chat on /v1/chat/completions.\nSet KERYX_GATEWAY_API_KEY, KERYX_GATEWAY_MAX_COST_SOMPI and KERYX_AGENT_DATA_DIR. See the ElizaOS example for configuration."
+                "keryx-gateway serves text chat on /v1/chat/completions.\nSet KERYX_GATEWAY_API_KEY, KERYX_GATEWAY_MAX_COST_SOMPI and KERYX_AGENT_DATA_DIR. KERYX_GATEWAY_DAILY_LIMIT_SOMPI caps the daily spending. Set KERYX_API_URL to submit through a Keryx relay instead of the node. See the ElizaOS example for configuration."
             );
             return Ok(());
         }
@@ -363,10 +384,20 @@ pub async fn run_gateway() -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr)
         .await
         .context("bind the gateway HTTP listener")?;
+    let relay = match env::var_os("KERYX_API_URL") {
+        Some(_) => Some(crate::relay_base()?),
+        None => None,
+    };
+    let daily_limit = env::var("KERYX_GATEWAY_DAILY_LIMIT_SOMPI")
+        .ok()
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .context("invalid KERYX_GATEWAY_DAILY_LIMIT_SOMPI")?;
     let backend = NativeBackend::connect(
         Config::load()?,
-        crate::relay_base()?,
+        relay,
         Duration::from_secs(wait),
+        daily_limit,
     )
     .await?;
     eprintln!(

@@ -135,7 +135,6 @@ async fn validates_authentication_and_unsupported_requests_before_preparation() 
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
     for (field, value) in [
         ("model", json!("keryx-t0")),
-        ("stream", json!(true)),
         ("max_tokens", json!(4097)),
         (
             "tools",
@@ -177,6 +176,38 @@ async fn pending_response_includes_the_transaction_and_retry_key() {
     );
     assert_eq!(response.headers()["idempotency-key"], "pending-request");
     assert_eq!(response.headers()["x-should-retry"], "false");
+    server.abort();
+}
+
+#[tokio::test]
+async fn streams_the_answer_in_one_chunk_and_ignores_client_hints() {
+    let (base, _, server) = start_fixture().await;
+    let response = crate::relay_client()
+        .unwrap()
+        .post(format!("{base}/chat/completions"))
+        .bearer_auth(TEST_KEY)
+        .json(&json!({
+            "model": "keryx-t2", "stream": true, "stream_options": {"include_usage": true},
+            "stop": ["\n\n"], "metadata": {"agent": "demo"},
+            "messages": [{"role":"user","content":"Hi."}],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let body = response.text().await.unwrap();
+    let events: Vec<&str> = body
+        .split("\n\n")
+        .filter_map(|event| event.strip_prefix("data: "))
+        .collect();
+    assert_eq!(events.len(), 3);
+    let first: Value = serde_json::from_str(events[0]).unwrap();
+    assert_eq!(first["object"], "chat.completion.chunk");
+    assert_eq!(first["choices"][0]["delta"]["content"], TEST_REPLY);
+    let last: Value = serde_json::from_str(events[1]).unwrap();
+    assert_eq!(last["choices"][0]["finish_reason"], "stop");
+    assert_eq!(events[2], "[DONE]");
     server.abort();
 }
 

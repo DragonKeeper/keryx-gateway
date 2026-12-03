@@ -60,11 +60,12 @@ struct TranscriptMessage {
 }
 
 impl ChatRequest {
-    pub(super) fn into_input(self, max_cost: u64) -> Result<(String, RequestInput), ApiError> {
-        if self.stream == Some(true) || self.n.is_some_and(|count| count != 1) {
-            return Err(ApiError::invalid(
-                "Only one non-streaming response is supported.",
-            ));
+    pub(super) fn into_input(
+        self,
+        max_cost: u64,
+    ) -> Result<(String, RequestInput, bool), ApiError> {
+        if self.n.is_some_and(|count| count != 1) {
+            return Err(ApiError::invalid("Only one response is supported."));
         }
         for (name, value) in self.options {
             if !compatible_option(&name, &value) {
@@ -149,6 +150,7 @@ impl ChatRequest {
                 max_cost,
                 decision: None,
             },
+            self.stream == Some(true),
         ))
     }
 }
@@ -163,10 +165,13 @@ fn compatible_option(name: &str, value: &Value) -> bool {
             value.is_number()
         }
         "user" | "safety_identifier" => value.is_string(),
-        "store" | "logprobs" | "parallel_tool_calls" => value.as_bool() == Some(false),
-        "tools" | "functions" | "stop" => value.as_array().is_some_and(Vec::is_empty),
-        "tool_choice" | "function_call" => value.as_str() == Some("none"),
+        "store" | "logprobs" => value.as_bool() == Some(false),
+        // Tool calling is not served yet: a request that needs tools is refused, not answered in text.
+        "tools" | "functions" => value.as_array().is_some_and(Vec::is_empty),
+        "tool_choice" | "function_call" => matches!(value.as_str(), Some("none" | "auto")),
         "response_format" => value.get("type").and_then(Value::as_str) == Some("text"),
-        _ => false,
+        // Other options (stop, stream_options, metadata, parallel_tool_calls…) are hints the miner
+        // does not take; they are ignored so standard clients keep working.
+        _ => true,
     }
 }

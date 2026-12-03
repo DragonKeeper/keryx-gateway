@@ -1,16 +1,31 @@
 use crate::{
-    AnswerContent, Config, LocalRequest, RelayStatus, RequestInput, decrypt,
+    AnswerContent, Config, LocalRequest, RelayStatus, RequestInput, answer_content, decrypt,
     node::{Node, request_model},
     relay_body, relay_client, response_status,
     store::Store,
 };
 use axum::http::StatusCode;
-use keryx_consensus_core::config::params::Params;
-use keryx_inference::MIN_AI_REQUEST_PRIORITY_FEE;
+use keryx_consensus_core::{
+    config::params::{
+        DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
+        INKLING_2_MINI_MODEL_ID, LING_3_2_AIR_MODEL_ID, Params, QWEN3_8_27B_TURBO_MODEL_ID,
+        is_decision_model,
+    },
+    subnets::SUBNETWORK_ID_AI_RESPONSE,
+};
+use keryx_inference::{
+    AiResponsePayload, MIN_AI_REQUEST_PRIORITY_FEE, PrivateRequestSecret, open_response,
+};
+use keryx_rpc_core::RpcHash;
 use reqwest::{Client, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{
+    collections::HashSet,
+    fs,
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::{
     sync::Mutex,
     time::{sleep, timeout},
@@ -22,16 +37,29 @@ use super::{ApiError, Backend, ChatModel, Completion, Receipt};
 mod replay;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(3);
+const BLOCK_POLL: Duration = Duration::from_secs(1);
+
+const CHAT_MODEL_NAMES: &[([u8; 32], &str)] = &[
+    (GEMMA_4_26B_A4B_MODEL_ID, "Gemma-4-26B-A4B"),
+    (INKLING_2_MINI_MODEL_ID, "Inkling-2-Mini"),
+    (QWEN3_8_27B_TURBO_MODEL_ID, "Qwen3.8-27B-TURBO"),
+    (LING_3_2_AIR_MODEL_ID, "Ling-3.2-air"),
+    (GLM_5_3_FLASH_MODEL_ID, "GLM-5.3-Flash"),
+    (DEEPSEEK_V4_1_FLASH_MODEL_ID, "DeepSeek-V4.1-Flash"),
+];
 
 pub(super) struct NativeBackend {
     network: String,
     params: Params,
     node: Node,
     store: Store,
-    relay: String,
+    /// `None` talks to the node directly; `Some` submits and tracks through a Keryx relay.
+    relay: Option<String>,
     client: Client,
     prepare_lock: Mutex<()>,
     wait: Duration,
+    data_dir: PathBuf,
+    daily_limit: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -43,11 +71,24 @@ struct Catalog {
     models: Vec<ChatModel>,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct Spending {
+    day: u64,
+    sompi: u64,
+}
+
+fn today() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() / 86_400)
+}
+
 impl NativeBackend {
     pub(super) async fn connect(
         config: Config,
-        relay: String,
+        relay: Option<String>,
         wait: Duration,
+        daily_limit: Option<u64>,
     ) -> anyhow::Result<Self> {
         let client = relay_client()?;
         let store = Store::open(&config.data_dir)?;
@@ -62,14 +103,44 @@ impl NativeBackend {
             client,
             prepare_lock: Mutex::new(()),
             wait,
+            data_dir: config.data_dir,
+            daily_limit,
         })
     }
 
+    fn spending_path(&self) -> PathBuf {
+        self.data_dir.join("gateway-spending.json")
+    }
+
+    fn cursor_path(&self, request: &LocalRequest) -> PathBuf {
+        self.data_dir
+            .join("gateway-cursors")
+            .join(request.transaction_id.to_string())
+    }
+
+    fn spent_today(&self) -> u64 {
+        fs::read(self.spending_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Spending>(&bytes).ok())
+            .filter(|spending| spending.day == today())
+            .map_or(0, |spending| spending.sompi)
+    }
+
+    fn record_spending(&self, cost: u64) -> anyhow::Result<()> {
+        let spending = Spending {
+            day: today(),
+            sompi: self.spent_today().saturating_add(cost),
+        };
+        fs::write(self.spending_path(), serde_json::to_vec(&spending)?)?;
+        Ok(())
+    }
+
+    /// The saved request for this key, or a newly signed one. The flag is true for a new request.
     async fn signed_request(
         &self,
         input: RequestInput,
         idempotency_key: &str,
-    ) -> Result<LocalRequest, ApiError> {
+    ) -> Result<(LocalRequest, bool), ApiError> {
         let mut key = Sha256::new();
         key.update(b"keryx-gateway:v1\0");
         key.update(idempotency_key.as_bytes());
@@ -81,7 +152,7 @@ impl NativeBackend {
         let fingerprint = hex::encode(digest.finalize());
 
         // The store locks this wallet across processes. This guard serializes input selection and
-        // durable writes within the gateway, while other requests can keep polling the relay.
+        // durable writes within the gateway, while other requests can keep waiting for answers.
         let _guard = self.prepare_lock.lock().await;
         if let Some(saved) = self
             .store
@@ -98,7 +169,7 @@ impl NativeBackend {
             if saved.network != self.network {
                 return Err(ApiError::internal());
             }
-            return Ok(saved);
+            return Ok((saved, false));
         }
 
         let model = self
@@ -114,6 +185,16 @@ impl NativeBackend {
                 "This model exceeds the configured request spending limit.",
             ));
         }
+        if self
+            .daily_limit
+            .is_some_and(|limit| self.spent_today().saturating_add(model.cost_sompi) > limit)
+        {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "daily_limit_reached",
+                "The configured daily spending limit is reached.",
+            ));
+        }
         if model.eligible_miners == 0 {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -122,7 +203,7 @@ impl NativeBackend {
             ));
         }
         let mut model_id = [0; 32];
-        hex::decode_to_slice(&model.model_id, &mut model_id).map_err(|_| invalid_relay_reply())?;
+        hex::decode_to_slice(&model.model_id, &mut model_id).map_err(|_| invalid_reply())?;
         let reserved = self
             .store
             .reserved(&self.network)
@@ -132,15 +213,29 @@ impl NativeBackend {
         })?;
         request.prepare_key = Some(key);
         request.prepare_fingerprint = Some(fingerprint);
+        if self.relay.is_none() {
+            // Answers are searched from the sink seen before the first broadcast.
+            let sink = self.node.sink().await.map_err(|_| node_unavailable())?;
+            let path = self.cursor_path(&request);
+            fs::create_dir_all(path.parent().expect("cursor directory"))
+                .and_then(|()| fs::write(&path, sink.to_string()))
+                .map_err(|_| ApiError::internal())?;
+        }
         self.store
             .save(&request)
             .map_err(|_| ApiError::internal())?;
-        Ok(request)
+        self.record_spending(request.cost_sompi)
+            .map_err(|_| ApiError::internal())?;
+        Ok((request, true))
     }
 
-    async fn wait_for_answer(&self, request: &LocalRequest) -> Result<Completion, ApiError> {
+    async fn wait_for_answer(
+        &self,
+        relay: &str,
+        request: &LocalRequest,
+    ) -> Result<Completion, ApiError> {
         let id = request.transaction_id.to_string();
-        let submission = format!("{}/v1/requests", self.relay);
+        let submission = format!("{relay}/v1/requests");
         let poll_url = format!("{submission}/{id}");
         let receipt = self
             .client
@@ -151,11 +246,10 @@ impl NativeBackend {
         let mut status = relay_status(receipt, request, true).await?;
         loop {
             if let Some(status) = status
-                && let Some(answer) =
-                    decrypt(request, &status).map_err(|_| invalid_relay_reply())?
+                && let Some(answer) = decrypt(request, &status).map_err(|_| invalid_reply())?
             {
                 let AnswerContent::Chat { text } = answer.content else {
-                    return Err(invalid_relay_reply());
+                    return Err(invalid_reply());
                 };
                 return Ok(Completion {
                     text,
@@ -175,25 +269,103 @@ impl NativeBackend {
             status = relay_status(self.client.get(&poll_url).send().await, request, false).await?;
         }
     }
-}
 
-impl Backend for NativeBackend {
-    async fn models(&self) -> Result<Vec<ChatModel>, ApiError> {
+    /// Broadcasts the request to the node and reads blocks until a sealed answer opens.
+    async fn wait_on_node(
+        &self,
+        request: &LocalRequest,
+        fresh: bool,
+    ) -> Result<Completion, ApiError> {
+        if self.node.submit(&request.transaction).await.is_err() && fresh {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "keryx_submission_rejected",
+                "The Keryx node rejected the signed transaction.",
+            ));
+        }
+        let secret =
+            PrivateRequestSecret::from_hex(&request.secret).map_err(|_| ApiError::internal())?;
+        let request_id = request.transaction_id.as_bytes();
+        let mut low = match fs::read_to_string(self.cursor_path(request))
+            .ok()
+            .and_then(|text| text.trim().parse::<RpcHash>().ok())
+        {
+            Some(cursor) => cursor,
+            None => self.node.sink().await.map_err(|_| node_unavailable())?,
+        };
+        let mut seen = HashSet::new();
+        loop {
+            let page = self
+                .node
+                .blocks_from(low)
+                .await
+                .map_err(|_| node_unavailable())?;
+            for (hash, block) in page.block_hashes.iter().zip(&page.blocks) {
+                if !seen.insert(*hash) {
+                    continue;
+                }
+                for tx in &block.transactions {
+                    if tx.subnetwork_id != SUBNETWORK_ID_AI_RESPONSE {
+                        continue;
+                    }
+                    let Some(payload) = AiResponsePayload::deserialize(&tx.payload) else {
+                        continue;
+                    };
+                    let (Some(responder), Some(body)) = (payload.responder, &payload.private_body)
+                    else {
+                        continue;
+                    };
+                    if payload.request_hash != request_id {
+                        continue;
+                    }
+                    let Ok(plain) =
+                        open_response(&secret, &request_id, &responder.escrow_pubkey, body)
+                    else {
+                        continue;
+                    };
+                    let Some(AnswerContent::Chat { text }) = answer_content(false, &plain) else {
+                        continue;
+                    };
+                    return Ok(Completion {
+                        text,
+                        receipt: Receipt {
+                            network: request.network.clone(),
+                            model_id: hex::encode(
+                                request.model_id().map_err(|_| ApiError::internal())?,
+                            ),
+                            cost_sompi: request.cost_sompi,
+                            request_transaction_id: request.transaction_id.to_string(),
+                            response_transaction_id: tx
+                                .verbose_data
+                                .as_ref()
+                                .map(|data| data.transaction_id.to_string())
+                                .unwrap_or_default(),
+                            accepting_block: hash.to_string(),
+                        },
+                    });
+                }
+            }
+            match page.block_hashes.last() {
+                Some(last) if *last != low => low = *last,
+                _ => sleep(BLOCK_POLL).await,
+            }
+        }
+    }
+
+    async fn relay_models(&self, relay: &str) -> Result<Vec<ChatModel>, ApiError> {
         let response = self
             .client
-            .get(format!("{}/v1/models", self.relay))
+            .get(format!("{relay}/v1/models"))
             .send()
             .await
             .map_err(|_| relay_unavailable())?;
         if !response.status().is_success() {
             return Err(relay_unavailable());
         }
-        let body = relay_body(response)
-            .await
-            .map_err(|_| invalid_relay_reply())?;
-        let catalog: Catalog = serde_json::from_slice(&body).map_err(|_| invalid_relay_reply())?;
+        let body = relay_body(response).await.map_err(|_| invalid_reply())?;
+        let catalog: Catalog = serde_json::from_slice(&body).map_err(|_| invalid_reply())?;
         if catalog.network != self.network {
-            return Err(invalid_relay_reply());
+            return Err(invalid_reply());
         }
         if !catalog.synced || !catalog.inference_active {
             return Err(relay_unavailable());
@@ -212,11 +384,11 @@ impl Backend for NativeBackend {
             }
             let (_, id, reward) =
                 request_model(&self.params, catalog.virtual_daa_score, model.tier)
-                    .map_err(|_| invalid_relay_reply())?;
+                    .map_err(|_| invalid_reply())?;
             if model.model_id != hex::encode(id)
                 || model.cost_sompi != reward + MIN_AI_REQUEST_PRIORITY_FEE
             {
-                return Err(invalid_relay_reply());
+                return Err(invalid_reply());
             }
             models.push(model);
         }
@@ -225,15 +397,57 @@ impl Backend for NativeBackend {
         Ok(models)
     }
 
+    async fn node_models(&self) -> Result<Vec<ChatModel>, ApiError> {
+        let (daa, tiers) = self.node.catalog().await.map_err(|_| node_unavailable())?;
+        if !self.params.h18_activation.is_active(daa) {
+            return Ok(Vec::new());
+        }
+        Ok(tiers
+            .into_iter()
+            .filter(|(tier, model, _, _)| (2..=7).contains(tier) && !is_decision_model(model))
+            .map(|(tier, model, reward, miners)| ChatModel {
+                tier,
+                model_id: hex::encode(model),
+                name: CHAT_MODEL_NAMES
+                    .iter()
+                    .find(|(id, _)| *id == model)
+                    .map_or("unknown", |(_, name)| name)
+                    .to_owned(),
+                kind: "chat".to_owned(),
+                cost_sompi: reward + MIN_AI_REQUEST_PRIORITY_FEE,
+                eligible_miners: miners,
+            })
+            .collect())
+    }
+}
+
+impl Backend for NativeBackend {
+    async fn models(&self) -> Result<Vec<ChatModel>, ApiError> {
+        match &self.relay {
+            Some(relay) => self.relay_models(relay).await,
+            None => self.node_models().await,
+        }
+    }
+
     async fn complete(
         &self,
         input: RequestInput,
         idempotency_key: &str,
     ) -> Result<Completion, ApiError> {
-        let request = self.signed_request(input, idempotency_key).await?;
+        let (request, fresh) = self.signed_request(input, idempotency_key).await?;
         let id = request.transaction_id.to_string();
-        let result = timeout(self.wait, self.wait_for_answer(&request)).await.unwrap_or_else(|_| {
-            Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "keryx_request_pending", "Keryx has not returned a confirmed answer. Retry with the same Idempotency-Key."))
+        let answer = async {
+            match &self.relay {
+                Some(relay) => self.wait_for_answer(relay, &request).await,
+                None => self.wait_on_node(&request, fresh).await,
+            }
+        };
+        let result = timeout(self.wait, answer).await.unwrap_or_else(|_| {
+            Err(ApiError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "keryx_request_pending",
+                "Keryx has not returned a confirmed answer. Retry with the same Idempotency-Key.",
+            ))
         });
         result.map_err(|error| error.for_transaction(&id))
     }
@@ -252,7 +466,7 @@ async fn relay_status(
         return response_status(response, request)
             .await
             .map(Some)
-            .map_err(|_| invalid_relay_reply());
+            .map_err(|_| invalid_reply());
     }
     if status.is_server_error()
         || status == StatusCode::TOO_MANY_REQUESTS
@@ -272,7 +486,7 @@ async fn relay_status(
             "The relay rejected the signed Keryx transaction.",
         ));
     }
-    Err(invalid_relay_reply())
+    Err(invalid_reply())
 }
 
 fn relay_unavailable() -> ApiError {
@@ -283,10 +497,18 @@ fn relay_unavailable() -> ApiError {
     )
 }
 
-fn invalid_relay_reply() -> ApiError {
+fn node_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "keryx_unavailable",
+        "The trusted Keryx node is unavailable or not synced.",
+    )
+}
+
+fn invalid_reply() -> ApiError {
     ApiError::new(
         StatusCode::BAD_GATEWAY,
         "invalid_keryx_reply",
-        "The Keryx relay returned an unexpected response.",
+        "Keryx returned an unexpected response.",
     )
 }

@@ -141,6 +141,17 @@ enum AnswerContent {
     Decision { decision: DecisionResult },
 }
 
+/// Decoded plaintext of an answer: a decision, or chat text without the token ids trailer.
+fn answer_content(decision: bool, body: &[u8]) -> Option<AnswerContent> {
+    if decision {
+        return DecisionResult::decode(body).map(|decision| AnswerContent::Decision { decision });
+    }
+    let text = keryx_verifiable_inference::answer::decode(body).map_or(body, |(text, _)| text);
+    Some(AnswerContent::Chat {
+        text: String::from_utf8_lossy(text).into_owned(),
+    })
+}
+
 fn decrypt(request: &LocalRequest, status: &RelayStatus) -> Result<Option<Answer>> {
     let secret = PrivateRequestSecret::from_hex(&request.secret)?;
     let decision = is_decision_model(&request.model_id()?);
@@ -151,17 +162,8 @@ fn decrypt(request: &LocalRequest, status: &RelayStatus) -> Result<Option<Answer
             &answer.escrow_key.as_bytes(),
             &answer.encrypted_body,
         ) {
-            let content = if decision {
-                let Some(decision) = DecisionResult::decode(&body) else {
-                    continue;
-                };
-                AnswerContent::Decision { decision }
-            } else {
-                let text = keryx_verifiable_inference::answer::decode(&body)
-                    .map_or(&body[..], |(text, _)| text);
-                AnswerContent::Chat {
-                    text: String::from_utf8_lossy(text).into_owned(),
-                }
+            let Some(content) = answer_content(decision, &body) else {
+                continue;
             };
             return Ok(Some(Answer {
                 content,

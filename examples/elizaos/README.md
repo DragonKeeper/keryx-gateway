@@ -1,10 +1,10 @@
 # Keryx Gateway v0.1 and ElizaOS
 
-The demo makes one text call through ElizaOS's published OpenAI plugin. The Rust gateway accepts the OpenAI Chat Completions format, prepares and signs the sealed request with the shared H18 wallet, and uses the existing Keryx relay to submit the transaction and track its encrypted answer.
+The demo makes one text call through ElizaOS's published OpenAI plugin. The Rust gateway accepts the OpenAI Chat Completions format, prepares and signs the sealed request with the shared H18 wallet, submits it to the trusted node, and reads blocks until the encrypted answer opens. Set `KERYX_API_URL` to submit and track through a Keryx relay instead.
 
 ## Run the gateway
 
-Use the testnet-10 network with a synced Keryx node running `v1.6.9-PoM` and `--utxoindex`, an H18 chat provider, and the [Keryx relay](../../README.md#start-the-api-server) on the same network. Run these PowerShell commands from the repository root.
+Use the testnet-10 network with a synced Keryx node running `v1.6.9-PoM` and `--utxoindex`, and an H18 chat provider on the same network. The [Keryx relay](../../README.md#start-the-api-server) is optional. Run these PowerShell commands from the repository root.
 
 ```powershell
 $env:KERYX_NETWORK = 'testnet-10'
@@ -21,7 +21,7 @@ $env:KERYX_GATEWAY_MAX_COST_SOMPI = '180000000'
 cargo run --locked --manifest-path agent/Cargo.toml --bin keryx-gateway
 ```
 
-The gateway defaults to `127.0.0.1:8788` and holds the demo wallet's local lock for its lifetime. Set `KERYX_GATEWAY_ADDR` to choose a different listen address. `KERYX_GATEWAY_WAIT_SECONDS` controls the wait for a confirmed answer and defaults to 120 seconds.
+The gateway defaults to `127.0.0.1:8788` and holds the demo wallet's local lock for its lifetime. Set `KERYX_GATEWAY_ADDR` to choose a different listen address. `KERYX_GATEWAY_WAIT_SECONDS` controls the wait for an answer and defaults to 120 seconds. `KERYX_GATEWAY_DAILY_LIMIT_SOMPI` caps the total spent per UTC day.
 
 ## Run the ElizaOS demo
 
