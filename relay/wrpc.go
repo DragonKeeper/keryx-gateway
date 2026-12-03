@@ -35,7 +35,8 @@ func (endpoint nodeEndpoint) call(parent context.Context, method string, params 
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	conn.SetReadLimit(16 << 20)
+	// A getBlocks page with transactions can exceed 16 MiB.
+	conn.SetReadLimit(256 << 20)
 	deadline, _ := ctx.Deadline()
 	if err := conn.SetWriteDeadline(deadline); err != nil {
 		return err

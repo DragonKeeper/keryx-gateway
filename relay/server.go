@@ -321,13 +321,7 @@ type chainBatch struct {
 	Removed []string `json:"removedChainBlockHashes"`
 	Added   []string `json:"addedChainBlockHashes"`
 	Blocks  []struct {
-		Transactions []struct {
-			Subnet  string          `json:"subnetworkId"`
-			Payload json.RawMessage `json:"payload"`
-			Verbose struct {
-				ID string `json:"transactionId"`
-			} `json:"verboseData"`
-		} `json:"acceptedTransactions"`
+		Transactions []blockTransaction `json:"acceptedTransactions"`
 	} `json:"chainBlockAcceptedTransactions"`
 }
 
@@ -375,13 +369,158 @@ func (s *server) scan(ctx context.Context, entry *record) error {
 	if !info.Synced {
 		return errors.New("node is not synchronized")
 	}
-	var chain chainBatch
-	if err := s.rpc.call(ctx, "getVirtualChainFromBlockV2", map[string]any{
-		"startHash": entry.Cursor, "dataVerbosityLevel": "Full", "minConfirmationCount": 10,
-	}, &chain); err != nil {
+	chain, err := fetchChain(ctx, s.rpc, entry.Cursor)
+	if err != nil {
 		return err
 	}
 	return applyBatch(entry, chain)
+}
+
+type blockTransaction struct {
+	Subnet  string          `json:"subnetworkId"`
+	Payload json.RawMessage `json:"payload"`
+	Verbose struct {
+		ID string `json:"transactionId"`
+	} `json:"verboseData"`
+}
+
+const (
+	maxBlockPages      = 32
+	maxMergesetLookups = 64
+)
+
+// fetchChain reads the accepted transactions of the chain blocks added after cursor. Verbose
+// chain queries fail on outputs without a standard address, so transactions are read from blocks.
+func fetchChain(ctx context.Context, rpc rpcCaller, cursor string) (chainBatch, error) {
+	var path struct {
+		Removed  []string `json:"removedChainBlockHashes"`
+		Added    []string `json:"addedChainBlockHashes"`
+		Accepted []struct {
+			Block string   `json:"acceptingBlockHash"`
+			IDs   []string `json:"acceptedTransactionIds"`
+		} `json:"acceptedTransactionIds"`
+	}
+	if err := rpc.call(ctx, "getVirtualChainFromBlock", map[string]any{
+		"startHash": cursor, "includeAcceptedTransactionIds": true, "minConfirmationCount": 10,
+	}, &path); err != nil {
+		return chainBatch{}, err
+	}
+	accepted := make(map[string][]string, len(path.Accepted))
+	pending := make(map[string]bool)
+	for _, entry := range path.Accepted {
+		accepted[entry.Block] = entry.IDs
+		for _, id := range entry.IDs {
+			pending[id] = true
+		}
+	}
+	found := make(map[string]blockTransaction)
+	resolve := func(txs []blockTransaction) {
+		for _, tx := range txs {
+			if pending[tx.Verbose.ID] {
+				delete(pending, tx.Verbose.ID)
+				found[tx.Verbose.ID] = tx
+			}
+		}
+	}
+	last := ""
+	if len(path.Added) > 0 {
+		last = path.Added[len(path.Added)-1]
+	}
+	low := cursor
+	for page := 0; page < maxBlockPages && len(pending) > 0; page++ {
+		var blocks struct {
+			Hashes []string `json:"blockHashes"`
+			Blocks []struct {
+				Transactions []blockTransaction `json:"transactions"`
+			} `json:"blocks"`
+		}
+		if err := rpc.call(ctx, "getBlocks", map[string]any{
+			"lowHash": low, "includeBlocks": true, "includeTransactions": true,
+		}, &blocks); err != nil {
+			return chainBatch{}, err
+		}
+		covered := false
+		for i, block := range blocks.Blocks {
+			resolve(block.Transactions)
+			if i < len(blocks.Hashes) && blocks.Hashes[i] == last {
+				covered = true
+			}
+		}
+		if covered || len(blocks.Hashes) < 2 || blocks.Hashes[len(blocks.Hashes)-1] == low {
+			break
+		}
+		low = blocks.Hashes[len(blocks.Hashes)-1]
+	}
+	// Blocks outside the cursor's future can still be merged by the added chain: read the mergeset
+	// of each chain block that has unresolved transactions.
+	lookups := 0
+	read := make(map[string]bool)
+	for _, block := range path.Added {
+		if len(pending) == 0 || lookups >= maxMergesetLookups {
+			break
+		}
+		missing := false
+		for _, id := range accepted[block] {
+			if pending[id] {
+				missing = true
+				break
+			}
+		}
+		if !missing {
+			continue
+		}
+		var chainBlock struct {
+			Block struct {
+				Verbose struct {
+					Blues []string `json:"mergeSetBluesHashes"`
+				} `json:"verboseData"`
+			} `json:"block"`
+		}
+		lookups++
+		if err := rpc.call(ctx, "getBlock", map[string]any{"hash": block, "includeTransactions": false}, &chainBlock); err != nil {
+			return chainBatch{}, err
+		}
+		for _, blue := range chainBlock.Block.Verbose.Blues {
+			if read[blue] || lookups >= maxMergesetLookups {
+				continue
+			}
+			read[blue] = true
+			var merged struct {
+				Block struct {
+					Transactions []blockTransaction `json:"transactions"`
+				} `json:"block"`
+			}
+			lookups++
+			if err := rpc.call(ctx, "getBlock", map[string]any{"hash": blue, "includeTransactions": true}, &merged); err != nil {
+				return chainBatch{}, err
+			}
+			resolve(merged.Block.Transactions)
+		}
+	}
+	chain := chainBatch{Removed: path.Removed}
+	for _, block := range path.Added {
+		ids := accepted[block]
+		complete := true
+		for _, id := range ids {
+			if pending[id] {
+				complete = false
+				break
+			}
+		}
+		if !complete {
+			// Stop at the first chain block whose transactions were not all read; the next scan resumes there.
+			break
+		}
+		chain.Added = append(chain.Added, block)
+		var txs []blockTransaction
+		for _, id := range ids {
+			txs = append(txs, found[id])
+		}
+		chain.Blocks = append(chain.Blocks, struct {
+			Transactions []blockTransaction `json:"acceptedTransactions"`
+		}{txs})
+	}
+	return chain, nil
 }
 
 func applyBatch(entry *record, chain chainBatch) error {

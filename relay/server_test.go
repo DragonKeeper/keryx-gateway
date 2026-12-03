@@ -64,12 +64,45 @@ func (r *replay) call(_ context.Context, method string, params any, result any) 
 		return json.Unmarshal([]byte(`{"transactionId":"`+r.txid+`"}`), result)
 	case "getMempoolEntry":
 		return errors.New("transaction not visible before retry")
-	case "getVirtualChainFromBlockV2":
+	case "getVirtualChainFromBlock":
 		call := params.(map[string]any)
-		if call["startHash"] != strings.Repeat("a", 64) || call["minConfirmationCount"] != 10 {
-			return errors.New("expected persisted pre-broadcast cursor and minimum confirmations")
+		if call["startHash"] != strings.Repeat("a", 64) || call["minConfirmationCount"] != 10 || call["includeAcceptedTransactionIds"] != true {
+			return errors.New("expected persisted pre-broadcast cursor, accepted IDs and minimum confirmations")
 		}
-		return json.Unmarshal(r.chain, result)
+		var chain chainBatch
+		if err := json.Unmarshal(r.chain, &chain); err != nil {
+			return err
+		}
+		accepted := []map[string]any{}
+		for i, block := range chain.Added {
+			ids := []string{}
+			for _, tx := range chain.Blocks[i].Transactions {
+				ids = append(ids, tx.Verbose.ID)
+			}
+			accepted = append(accepted, map[string]any{"acceptingBlockHash": block, "acceptedTransactionIds": ids})
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"removedChainBlockHashes": chain.Removed, "addedChainBlockHashes": chain.Added, "acceptedTransactionIds": accepted,
+		})
+		return json.Unmarshal(raw, result)
+	case "getBlocks":
+		call := params.(map[string]any)
+		if call["lowHash"] != strings.Repeat("a", 64) || call["includeTransactions"] != true {
+			return errors.New("expected blocks with transactions from the cursor")
+		}
+		var chain chainBatch
+		if err := json.Unmarshal(r.chain, &chain); err != nil {
+			return err
+		}
+		txs := []blockTransaction{}
+		for _, block := range chain.Blocks {
+			txs = append(txs, block.Transactions...)
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"blockHashes": []string{strings.Repeat("a", 64)},
+			"blocks":      []map[string]any{{"transactions": txs}},
+		})
+		return json.Unmarshal(raw, result)
 	default:
 		return errors.New("unexpected RPC call: " + method)
 	}
