@@ -34,6 +34,8 @@ use tokio::{
 use super::{ApiError, Backend, ChatModel, Completion, Receipt};
 
 #[cfg(test)]
+mod direct;
+#[cfg(test)]
 mod replay;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(3);
