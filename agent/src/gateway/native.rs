@@ -7,9 +7,9 @@ use crate::{
 use axum::http::StatusCode;
 use keryx_consensus_core::{
     config::params::{
-        DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLM_5_3_FLASH_MODEL_ID,
-        INKLING_2_MINI_MODEL_ID, LING_3_2_AIR_MODEL_ID, Params, QWEN3_8_27B_TURBO_MODEL_ID,
-        is_decision_model,
+        DEEPSEEK_V4_1_FLASH_MODEL_ID, GEMMA_4_26B_A4B_MODEL_ID, GLIDE_9B_MODEL_ID,
+        GLM_5_3_FLASH_MODEL_ID, INKLING_2_MINI_MODEL_ID, KEV_4B_MODEL_ID, LING_3_2_AIR_MODEL_ID,
+        Params, QWEN3_8_27B_TURBO_MODEL_ID, is_decision_model,
     },
     subnets::SUBNETWORK_ID_AI_RESPONSE,
 };
@@ -39,7 +39,9 @@ mod replay;
 const SCAN_INTERVAL: Duration = Duration::from_secs(3);
 const BLOCK_POLL: Duration = Duration::from_secs(1);
 
-const CHAT_MODEL_NAMES: &[([u8; 32], &str)] = &[
+const MODEL_NAMES: &[([u8; 32], &str)] = &[
+    (KEV_4B_MODEL_ID, "Kev-4B"),
+    (GLIDE_9B_MODEL_ID, "GLiDE-9B"),
     (GEMMA_4_26B_A4B_MODEL_ID, "Gemma-4-26B-A4B"),
     (INKLING_2_MINI_MODEL_ID, "Inkling-2-Mini"),
     (QWEN3_8_27B_TURBO_MODEL_ID, "Qwen3.8-27B-TURBO"),
@@ -152,6 +154,10 @@ impl NativeBackend {
         digest.update([input.tier]);
         digest.update(input.max_tokens.to_le_bytes());
         digest.update(input.prompt.as_bytes());
+        if let Some(decision) = &input.decision {
+            digest.update(b"\0decision\0");
+            digest.update(serde_json::to_vec(decision).map_err(|_| ApiError::internal())?);
+        }
         if let Some(query) = input.augment.as_ref().and_then(|a| a.web_query.as_ref()) {
             digest.update(b"\0web\0");
             digest.update(query.as_bytes());
@@ -183,8 +189,14 @@ impl NativeBackend {
             .models()
             .await?
             .into_iter()
-            .find(|model| model.tier == input.tier)
-            .ok_or_else(ApiError::model_not_found)?;
+            .find(|model| {
+                model.tier == input.tier && (model.kind == "decision") == input.decision.is_some()
+            })
+            .ok_or_else(if input.decision.is_some() {
+                ApiError::decision_model_not_found
+            } else {
+                ApiError::model_not_found
+            })?;
         if model.cost_sompi > input.max_cost {
             return Err(ApiError::new(
                 StatusCode::PAYMENT_REQUIRED,
@@ -257,23 +269,12 @@ impl NativeBackend {
             if let Some(status) = status
                 && let Some(answer) = decrypt(request, &status).map_err(|_| invalid_reply())?
             {
-                let AnswerContent::Chat { text } = answer.content else {
-                    return Err(invalid_reply());
-                };
-                return Ok(Completion {
-                    sources: request.web_sources.clone(),
-                    text,
-                    receipt: Receipt {
-                        network: request.network.clone(),
-                        model_id: hex::encode(
-                            request.model_id().map_err(|_| ApiError::internal())?,
-                        ),
-                        cost_sompi: request.cost_sompi,
-                        request_transaction_id: id,
-                        response_transaction_id: answer.transaction_id,
-                        accepting_block: answer.accepting_block,
-                    },
-                });
+                return completion(
+                    request,
+                    answer.content,
+                    answer.transaction_id,
+                    answer.accepting_block,
+                );
             }
             sleep(SCAN_INTERVAL).await;
             status = relay_status(self.client.get(&poll_url).send().await, request, false).await?;
@@ -296,6 +297,7 @@ impl NativeBackend {
         let secret =
             PrivateRequestSecret::from_hex(&request.secret).map_err(|_| ApiError::internal())?;
         let request_id = request.transaction_id.as_bytes();
+        let decision = is_decision_model(&request.model_id().map_err(|_| ApiError::internal())?);
         let mut low = match fs::read_to_string(self.cursor_path(request))
             .ok()
             .and_then(|text| text.trim().parse::<RpcHash>().ok())
@@ -333,27 +335,18 @@ impl NativeBackend {
                     else {
                         continue;
                     };
-                    let Some(AnswerContent::Chat { text }) = answer_content(false, &plain) else {
+                    let Some(content) = answer_content(decision, &plain) else {
                         continue;
                     };
-                    return Ok(Completion {
-                        sources: request.web_sources.clone(),
-                        text,
-                        receipt: Receipt {
-                            network: request.network.clone(),
-                            model_id: hex::encode(
-                                request.model_id().map_err(|_| ApiError::internal())?,
-                            ),
-                            cost_sompi: request.cost_sompi,
-                            request_transaction_id: request.transaction_id.to_string(),
-                            response_transaction_id: tx
-                                .verbose_data
-                                .as_ref()
-                                .map(|data| data.transaction_id.to_string())
-                                .unwrap_or_default(),
-                            accepting_block: hash.to_string(),
-                        },
-                    });
+                    return completion(
+                        request,
+                        content,
+                        tx.verbose_data
+                            .as_ref()
+                            .map(|data| data.transaction_id.to_string())
+                            .unwrap_or_default(),
+                        hash.to_string(),
+                    );
                 }
             }
             match page.block_hashes.last() {
@@ -390,7 +383,12 @@ impl NativeBackend {
         }
         let mut models = Vec::new();
         for model in catalog.models {
-            if model.kind != "chat" || !(2..=7).contains(&model.tier) {
+            let tiers = match model.kind.as_str() {
+                "chat" => 2..=7,
+                "decision" => 0..=1,
+                _ => continue,
+            };
+            if !tiers.contains(&model.tier) {
                 continue;
             }
             let (_, id, reward) =
@@ -415,16 +413,27 @@ impl NativeBackend {
         }
         Ok(tiers
             .into_iter()
-            .filter(|(tier, model, _, _)| (2..=7).contains(tier) && !is_decision_model(model))
+            .filter(|(tier, model, _, _)| {
+                if is_decision_model(model) {
+                    *tier <= 1
+                } else {
+                    (2..=7).contains(tier)
+                }
+            })
             .map(|(tier, model, reward, miners)| ChatModel {
                 tier,
                 model_id: hex::encode(model),
-                name: CHAT_MODEL_NAMES
+                name: MODEL_NAMES
                     .iter()
                     .find(|(id, _)| *id == model)
                     .map_or("unknown", |(_, name)| name)
                     .to_owned(),
-                kind: "chat".to_owned(),
+                kind: if is_decision_model(&model) {
+                    "decision"
+                } else {
+                    "chat"
+                }
+                .to_owned(),
                 cost_sompi: reward + MIN_AI_REQUEST_PRIORITY_FEE,
                 eligible_miners: miners,
             })
@@ -462,6 +471,31 @@ impl Backend for NativeBackend {
         });
         result.map_err(|error| error.for_transaction(&id))
     }
+}
+
+fn completion(
+    request: &LocalRequest,
+    content: AnswerContent,
+    response_transaction_id: String,
+    accepting_block: String,
+) -> Result<Completion, ApiError> {
+    let (text, decision) = match content {
+        AnswerContent::Chat { text } => (text, None),
+        AnswerContent::Decision { decision } => (String::new(), Some(decision)),
+    };
+    Ok(Completion {
+        sources: request.web_sources.clone(),
+        text,
+        decision,
+        receipt: Receipt {
+            network: request.network.clone(),
+            model_id: hex::encode(request.model_id().map_err(|_| ApiError::internal())?),
+            cost_sompi: request.cost_sompi,
+            request_transaction_id: request.transaction_id.to_string(),
+            response_transaction_id,
+            accepting_block,
+        },
+    })
 }
 
 async fn relay_status(
@@ -517,9 +551,5 @@ fn node_unavailable() -> ApiError {
 }
 
 fn invalid_reply() -> ApiError {
-    ApiError::new(
-        StatusCode::BAD_GATEWAY,
-        "invalid_keryx_reply",
-        "Keryx returned an unexpected response.",
-    )
+    ApiError::invalid_reply()
 }

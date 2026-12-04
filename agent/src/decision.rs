@@ -1,13 +1,13 @@
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use keryx_verifiable_inference::decision::{
     DecisionAnswer, DecisionOption, DecisionRequest, MAX_OPTIONS, QuestionType,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum DecisionKind {
+pub(crate) enum DecisionKind {
     Choice,
     Score,
     YesNo,
@@ -15,21 +15,21 @@ enum DecisionKind {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct OptionInput {
-    key: Zeroizing<String>,
+pub(crate) struct OptionInput {
+    pub(crate) key: Zeroizing<String>,
     #[serde(default)]
-    description: Zeroizing<String>,
+    pub(crate) description: Zeroizing<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DecisionInput {
     #[serde(rename = "type")]
-    kind: DecisionKind,
-    state: Zeroizing<String>,
+    pub(crate) kind: DecisionKind,
+    pub(crate) state: Zeroizing<String>,
     #[serde(default)]
-    instructions: Zeroizing<String>,
-    options: Vec<OptionInput>,
+    pub(crate) instructions: Zeroizing<String>,
+    pub(crate) options: Vec<OptionInput>,
 }
 
 impl DecisionInput {
@@ -43,38 +43,43 @@ impl DecisionInput {
             )
     }
 
-    pub(crate) fn encode(&self, max_prompt: usize) -> Result<Zeroizing<Vec<u8>>> {
-        ensure!(
-            !self.options.is_empty() && self.options.len() <= MAX_OPTIONS,
-            "provide 1 to {MAX_OPTIONS} decision options"
-        );
+    /// Checks the decision against the wire rules and the prompt budget of its model.
+    pub(crate) fn check(&self, max_prompt: usize) -> Result<QuestionType, &'static str> {
+        if self.options.is_empty() || self.options.len() > MAX_OPTIONS {
+            return Err("Provide 1 to 255 decision options.");
+        }
         let kind = match self.kind {
             DecisionKind::Choice => {
-                ensure!(
-                    self.options.iter().all(|option| !option.key.is_empty()),
-                    "choice options require a key"
-                );
+                if self.options.iter().any(|option| option.key.is_empty()) {
+                    return Err("Choice options require a key.");
+                }
                 QuestionType::Choice
             }
             DecisionKind::Score => {
-                ensure!(
-                    self.options
-                        .iter()
-                        .all(|option| !option.description.is_empty()),
-                    "score options require a description"
-                );
+                if self
+                    .options
+                    .iter()
+                    .any(|option| option.description.is_empty())
+                {
+                    return Err("Score options require a description.");
+                }
                 QuestionType::Score
             }
             DecisionKind::YesNo => {
-                ensure!(
-                    self.options.len() == 2
-                        && *self.options[0].key == "false"
-                        && *self.options[1].key == "true",
-                    "yes_no options must be ordered false, then true"
-                );
+                if !(self.options.len() == 2
+                    && *self.options[0].key == "false"
+                    && *self.options[1].key == "true")
+                {
+                    return Err("Yes/no options must be ordered false, then true.");
+                }
                 QuestionType::Noul
             }
         };
+        if self.options.iter().any(|option| {
+            option.key.len() > u16::MAX as usize || option.description.len() > u16::MAX as usize
+        }) {
+            return Err("Option keys and descriptions must stay under 64 KiB.");
+        }
         let option_bytes: usize = self
             .options
             .iter()
@@ -83,10 +88,14 @@ impl DecisionInput {
                 8 + option.key.len() + option.description.len()
             })
             .sum();
-        ensure!(
-            15 + self.state.len() + self.instructions.len() + option_bytes <= max_prompt,
-            "the decision must fit the model's context"
-        );
+        if 15 + self.state.len() + self.instructions.len() + option_bytes > max_prompt {
+            return Err("The decision exceeds the model context.");
+        }
+        Ok(kind)
+    }
+
+    pub(crate) fn encode(&self, max_prompt: usize) -> Result<Zeroizing<Vec<u8>>> {
+        let kind = self.check(max_prompt).map_err(anyhow::Error::msg)?;
         let request = DecisionRequest {
             kind,
             state: self.state.to_string(),
@@ -106,9 +115,9 @@ impl DecisionInput {
 
 #[derive(Serialize)]
 pub(crate) struct DecisionResult {
-    selected_index: usize,
-    positions: Vec<u32>,
-    scores: Vec<f32>,
+    pub(crate) selected_index: usize,
+    pub(crate) positions: Vec<u32>,
+    pub(crate) scores: Vec<f32>,
 }
 
 impl DecisionResult {

@@ -77,6 +77,16 @@ pub(crate) fn chat_prompt_limit(tier: u8, max_tokens: u32) -> usize {
         * BYTES_PER_TOKEN
 }
 
+/// Longest encoded decision, in bytes, sent for the decision `tier`.
+pub(crate) fn decision_prompt_limit(tier: u8) -> usize {
+    keryx_consensus_core::config::params::safe_prompt_len(
+        tier,
+        0,
+        keryx_consensus_core::config::params::Lineup::H18,
+    )
+    .unwrap_or_default() as usize
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RequestInput {
@@ -86,21 +96,22 @@ pub(crate) struct RequestInput {
     #[serde(rename = "max_cost_sompi")]
     max_cost: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    decision: Option<DecisionInput>,
+    pub(crate) decision: Option<DecisionInput>,
     #[serde(skip)]
     augment: Option<gateway::Augment>,
 }
 
 impl RequestInput {
-    fn ensure_allowed(&self) -> Result<()> {
+    pub(crate) fn allowed(&self) -> bool {
         let parts: Vec<&str> = std::iter::once(self.prompt.as_str())
             .chain(self.decision.iter().flat_map(DecisionInput::text_parts))
             .collect();
         let text = Zeroizing::new(parts.join("\n"));
-        ensure!(
-            !content_guard::is_blocked(&text, &[]),
-            content_guard::BLOCKED_MESSAGE
-        );
+        !content_guard::is_blocked(&text, &[])
+    }
+
+    fn ensure_allowed(&self) -> Result<()> {
+        ensure!(self.allowed(), content_guard::BLOCKED_MESSAGE);
         Ok(())
     }
 }

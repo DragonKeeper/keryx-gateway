@@ -13,14 +13,24 @@ struct Fixture(Observed);
 
 impl Backend for Fixture {
     async fn models(&self) -> Result<Vec<ChatModel>, ApiError> {
-        Ok(vec![ChatModel {
-            tier: 2,
-            kind: "chat".into(),
-            model_id: "a".repeat(64),
-            name: "Synthetic chat model".into(),
-            cost_sompi: 180_000_000,
-            eligible_miners: 1,
-        }])
+        Ok(vec![
+            ChatModel {
+                tier: 1,
+                kind: "decision".into(),
+                model_id: "b".repeat(64),
+                name: "Synthetic decision model".into(),
+                cost_sompi: 130_000_000,
+                eligible_miners: 1,
+            },
+            ChatModel {
+                tier: 2,
+                kind: "chat".into(),
+                model_id: "a".repeat(64),
+                name: "Synthetic chat model".into(),
+                cost_sompi: 180_000_000,
+                eligible_miners: 1,
+            },
+        ])
     }
 
     async fn complete(&self, input: RequestInput, key: &str) -> Result<Completion, ApiError> {
@@ -39,8 +49,17 @@ impl Backend for Fixture {
             .for_transaction(REQUEST_TX));
         }
         let tools = input.prompt.starts_with("You can call tools.");
+        let decision = input.decision.as_ref().map(|decision| {
+            let scores: Vec<f32> = (0..decision.options.len()).map(|i| i as f32).collect();
+            crate::decision::DecisionResult {
+                selected_index: scores.len() - 1,
+                positions: (10..10 + scores.len() as u32).collect(),
+                scores,
+            }
+        });
         Ok(Completion {
             sources: None,
+            decision,
             text: if tools { TOOL_REPLY } else { TEST_REPLY }.into(),
             receipt: Receipt {
                 network: "testnet-10".into(),
@@ -437,5 +456,119 @@ async fn streams_tool_calls_and_serves_legacy_functions() {
     assert_eq!(choice["finish_reason"], "function_call");
     assert_eq!(choice["message"]["function_call"]["name"], "get_weather");
     assert!(choice["message"].get("tool_calls").is_none());
+    server.abort();
+}
+
+async fn post_decide(base: &str, body: Value) -> reqwest::Response {
+    crate::relay_client()
+        .unwrap()
+        .post(format!("{base}/decide"))
+        .bearer_auth(TEST_KEY)
+        .header("idempotency-key", "decision-1")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn decides_with_probabilities_and_a_receipt() {
+    let (base, seen, server) = start_fixture().await;
+    let response = post_decide(
+        &base,
+        json!({
+            "type": "choice", "state": "BTC fell 4% in an hour.", "instructions": "Pick the action.",
+            "options": [{"key": "hold"}, {"key": "sell", "description": "Close the position"}],
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["idempotency-key"], "decision-1");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["model"], "keryx-t1");
+    assert_eq!(body["type"], "choice");
+    assert_eq!(body["selected"]["index"], 1);
+    assert_eq!(body["selected"]["key"], "sell");
+    let p0 = body["options"][0]["probability"].as_f64().unwrap();
+    let p1 = body["selected"]["probability"].as_f64().unwrap();
+    assert!((p0 + p1 - 1.0).abs() < 1e-9 && p1 > p0);
+    assert_eq!(body["keryx"]["request_transaction_id"], REQUEST_TX);
+    let observed = seen.lock().unwrap().clone();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(
+        (observed[0].0, observed[0].1, observed[0].2.as_str()),
+        (1, 0, "")
+    );
+
+    let response = post_decide(
+        &base,
+        json!({"model": "keryx-t0", "type": "yes_no", "state": "Is the sky green?"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["model"], "keryx-t0");
+    assert_eq!(body["selected"]["key"], "true");
+    assert_eq!(body["options"][0]["key"], "false");
+    server.abort();
+}
+
+#[tokio::test]
+async fn refuses_invalid_decisions_before_preparation() {
+    let (base, seen, server) = start_fixture().await;
+    for (body, code) in [
+        (
+            json!({"type": "choice", "state": "s", "options": []}),
+            "invalid_request",
+        ),
+        (json!({"type": "choice", "state": "s"}), "invalid_request"),
+        (
+            json!({"type": "choice", "state": "s", "options": [{"key": ""}]}),
+            "invalid_request",
+        ),
+        (
+            json!({"type": "score", "state": "s", "options": [{"key": "1"}]}),
+            "invalid_request",
+        ),
+        (
+            json!({"type": "yes_no", "state": "s", "options": [{"key": "true"}, {"key": "false"}]}),
+            "invalid_request",
+        ),
+        (
+            json!({"type": "choice", "state": "s", "options": [{"key": "a"}], "temperature": 0}),
+            "invalid_request",
+        ),
+        (
+            json!({"model": "keryx-t2", "type": "yes_no", "state": "s"}),
+            "model_not_found",
+        ),
+        (
+            json!({"type": "yes_no", "state": "x".repeat(200_000)}),
+            "invalid_request",
+        ),
+        (
+            json!({"type": "yes_no", "state": "The character is 12 years old.", "instructions": "Is it sexual?"}),
+            "content_policy_violation",
+        ),
+    ] {
+        let response = post_decide(&base, body).await;
+        assert!(response.status().is_client_error());
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], code);
+    }
+    assert!(seen.lock().unwrap().is_empty());
+
+    let models: Value = crate::relay_client()
+        .unwrap()
+        .get(format!("{base}/models"))
+        .bearer_auth(TEST_KEY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models["data"].as_array().unwrap().len(), 1);
+    assert_eq!(models["data"][0]["id"], "keryx-t2");
     server.abort();
 }

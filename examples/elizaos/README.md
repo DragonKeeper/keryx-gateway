@@ -48,8 +48,16 @@ The script prints the assistant's text and the Keryx request transaction ID. For
 | --- | --- |
 | `GET /v1/models` | Lists the active H18 chat tiers as `keryx-t2` through `keryx-t7` with their costs and provider counts |
 | `POST /v1/chat/completions` | Accepts a model and text messages and returns one assistant reply after confirmation |
+| `POST /v1/decide` | Accepts a typed decision for `keryx-t0` or `keryx-t1` and returns the selected option with a probability per option |
 
-Both routes use a bearer token. Chat uses `max_tokens` or `max_completion_tokens`, defaults to 256, and preserves text message order. The miner controls sampling. The response includes a `keryx` receipt with the network, model ID, cost, request and response transaction IDs, and accepting block.
+All routes use a bearer token. Chat uses `max_tokens` or `max_completion_tokens`, defaults to 256, and preserves text message order. The miner controls sampling. The response includes a `keryx` receipt with the network, model ID, cost, request and response transaction IDs, and accepting block.
+
+A decision has a `type` (`choice`, `score` or `yes_no`), a `state`, optional `instructions` and `options` (`key` and `description`). `model` defaults to `keryx-t1`. A `choice` option needs a key, a `score` option a description; `yes_no` options default to `false` then `true`. The response holds `selected` and `options`, each with its `index`, `key`, `description`, `score` and `probability` (softmax of the scores), and the `keryx` receipt.
+
+```json
+{"type": "choice", "state": "BTC fell 4% in an hour.", "instructions": "Pick the action.",
+ "options": [{"key": "hold"}, {"key": "sell", "description": "Close the position"}]}
+```
 
 Pass an `Idempotency-Key` header to reuse the same signed transaction if a request is interrupted. When the wait expires, the gateway returns `keryx_request_pending` with the transaction ID and retry key in the response headers. A new key prepares a new paid request.
 

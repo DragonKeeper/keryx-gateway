@@ -1,4 +1,5 @@
 mod chat;
+mod decide;
 mod language;
 mod native;
 mod prompt;
@@ -31,8 +32,8 @@ use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::Semaphore};
 use zeroize::Zeroizing;
 
-use self::{chat::ChatRequest, native::NativeBackend};
-use crate::{Config, RequestInput};
+use self::{chat::ChatRequest, decide::DecideRequest, native::NativeBackend};
+use crate::{Config, RequestInput, decision::DecisionResult};
 
 const BODY_LIMIT: usize = 256 * 1024;
 const DEFAULT_ADDRESS: &str = "127.0.0.1:8788";
@@ -68,6 +69,7 @@ struct Receipt {
 
 struct Completion {
     text: String,
+    decision: Option<DecisionResult>,
     receipt: Receipt,
     sources: Option<Vec<WebSource>>,
 }
@@ -96,11 +98,12 @@ impl<B: Backend> Gateway<B> {
             )
             .route("/v1/models", get(list_models::<B>))
             .route("/v1/chat/completions", post(chat_completion::<B>))
+            .route("/v1/decide", post(decide::<B>))
             .fallback(|| async {
                 ApiError::new(
                     StatusCode::NOT_FOUND,
                     "route_not_found",
-                    "Use /v1/models or /v1/chat/completions.",
+                    "Use /v1/models, /v1/chat/completions or /v1/decide.",
                 )
             })
             .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -126,6 +129,40 @@ impl<B: Backend> Gateway<B> {
             ))
         }
     }
+
+    /// Prepares or resumes the request of `headers`' Idempotency-Key and waits for its answer.
+    async fn run(
+        &self,
+        headers: &HeaderMap,
+        input: RequestInput,
+    ) -> Result<(Completion, String), ApiError> {
+        let key = request_key(headers)?;
+        let _permit = self.in_flight.try_acquire().map_err(|_| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "gateway_busy",
+                "The gateway is processing other requests.",
+            )
+        })?;
+        let completion = self
+            .backend
+            .complete(input, &key)
+            .await
+            .map_err(|mut error| {
+                if error.transaction_id.is_some() {
+                    error.idempotency_key = Some(key.clone());
+                }
+                error
+            })?;
+        Ok((completion, key))
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 async fn list_models<B: Backend>(
@@ -136,6 +173,7 @@ async fn list_models<B: Backend>(
     let models = gateway.backend.models().await?;
     let data: Vec<_> = models
         .into_iter()
+        .filter(|model| model.kind == "chat")
         .map(|model| {
             json!({
                 "id": format!("keryx-t{}", model.tier),
@@ -171,28 +209,8 @@ async fn chat_completion<B: Backend>(
         stream,
         tools,
     } = request.into_input(gateway.max_cost, gateway.web)?;
-    let key = request_key(&headers)?;
-    let _permit = gateway.in_flight.try_acquire().map_err(|_| {
-        ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "gateway_busy",
-            "The gateway is processing other requests.",
-        )
-    })?;
-    let completion = gateway
-        .backend
-        .complete(input, &key)
-        .await
-        .map_err(|mut error| {
-            if error.transaction_id.is_some() {
-                error.idempotency_key = Some(key.clone());
-            }
-            error
-        })?;
-    let created = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let (completion, key) = gateway.run(&headers, input).await?;
+    let created = unix_now();
     let id = format!("chatcmpl-{}", completion.receipt.request_transaction_id);
     let request_tx = &completion.receipt.request_transaction_id;
     let called = tools
@@ -269,6 +287,55 @@ async fn chat_completion<B: Backend>(
         }))
         .into_response()
     };
+    add_request_headers(
+        response.headers_mut(),
+        Some(&key),
+        Some(&completion.receipt.request_transaction_id),
+    );
+    Ok(response)
+}
+
+async fn decide<B: Backend>(
+    State(gateway): State<Arc<Gateway<B>>>,
+    headers: HeaderMap,
+    request: Result<Json<DecideRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    gateway.authenticate(&headers)?;
+    let Json(request) = request.map_err(|rejection| {
+        ApiError::new(
+            rejection.status(),
+            "invalid_request",
+            "Expected a JSON decision with a type, a state and options.",
+        )
+    })?;
+    let decide::DecideInput { model, input } = request.into_input(gateway.max_cost)?;
+    let options = input.decision.as_ref().map(|decision| {
+        decision
+            .options
+            .iter()
+            .map(|option| (option.key.clone(), option.description.clone()))
+            .collect::<Vec<_>>()
+    });
+    let kind = input.decision.as_ref().map(|decision| decision.kind);
+    let (completion, key) = gateway.run(&headers, input).await?;
+    let request_tx = &completion.receipt.request_transaction_id;
+    let (selected, options) = completion
+        .decision
+        .as_ref()
+        .zip(options.as_deref())
+        .and_then(|(result, options)| decide::outcome(options, result))
+        .ok_or_else(|| ApiError::invalid_reply().for_transaction(request_tx))?;
+    let mut response = Json(json!({
+        "id": format!("decision-{request_tx}"),
+        "object": "keryx.decision",
+        "created": unix_now(),
+        "model": model,
+        "type": kind,
+        "selected": selected,
+        "options": options,
+        "keryx": completion.receipt,
+    }))
+    .into_response();
     add_request_headers(
         response.headers_mut(),
         Some(&key),
@@ -390,6 +457,22 @@ impl ApiError {
         )
     }
 
+    fn decision_model_not_found() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "model_not_found",
+            "Select keryx-t0 or keryx-t1 for a decision.",
+        )
+    }
+
+    fn invalid_reply() -> Self {
+        Self::new(
+            StatusCode::BAD_GATEWAY,
+            "invalid_keryx_reply",
+            "Keryx returned an unexpected response.",
+        )
+    }
+
     fn model_not_found() -> Self {
         Self::new(
             StatusCode::NOT_FOUND,
@@ -433,7 +516,7 @@ pub async fn run_gateway() -> anyhow::Result<()> {
     match env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
             println!(
-                "keryx-gateway serves text chat on /v1/chat/completions.\nSet KERYX_GATEWAY_API_KEY, KERYX_GATEWAY_MAX_COST_SOMPI and KERYX_AGENT_DATA_DIR. KERYX_GATEWAY_DAILY_LIMIT_SOMPI caps the daily spending. Set KERYX_API_URL to submit through a Keryx relay instead of the node. KERYX_GATEWAY_WEB=off|auto|on attaches web search results (off by default; a request with web_search_options always searches) through KERYX_GATEWAY_WEB_ENDPOINT. See the ElizaOS example for configuration."
+                "keryx-gateway serves text chat on /v1/chat/completions and typed decisions on /v1/decide.\nSet KERYX_GATEWAY_API_KEY, KERYX_GATEWAY_MAX_COST_SOMPI and KERYX_AGENT_DATA_DIR. KERYX_GATEWAY_DAILY_LIMIT_SOMPI caps the daily spending. Set KERYX_API_URL to submit through a Keryx relay instead of the node. KERYX_GATEWAY_WEB=off|auto|on attaches web search results (off by default; a request with web_search_options always searches) through KERYX_GATEWAY_WEB_ENDPOINT. See the ElizaOS example for configuration."
             );
             return Ok(());
         }
