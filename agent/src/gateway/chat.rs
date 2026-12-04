@@ -5,7 +5,11 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
-use super::{ApiError, prompt, web};
+use super::{
+    ApiError, prompt,
+    tools::{FunctionSpec, ToolPlan, ToolSpec},
+    web,
+};
 
 #[derive(Deserialize)]
 pub(super) struct ChatRequest {
@@ -16,6 +20,11 @@ pub(super) struct ChatRequest {
     stream: Option<bool>,
     n: Option<u32>,
     web_search_options: Option<Value>,
+    tools: Option<Vec<ToolSpec>>,
+    tool_choice: Option<Value>,
+    parallel_tool_calls: Option<bool>,
+    functions: Option<Vec<FunctionSpec>>,
+    function_call: Option<Value>,
     #[serde(flatten)]
     options: BTreeMap<String, Value>,
 }
@@ -27,15 +36,65 @@ enum Role {
     Developer,
     User,
     Assistant,
+    Tool,
+    Function,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Message {
     role: Role,
-    content: Content,
+    #[serde(default)]
+    content: Option<Content>,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCallIn>>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    function_call: Option<FunctionCallIn>,
+    // Echoed back by OpenAI clients with earlier assistant messages.
+    #[serde(default, rename = "refusal")]
+    _refusal: Option<Value>,
+    #[serde(default, rename = "annotations")]
+    _annotations: Option<Value>,
+    #[serde(default, rename = "audio")]
+    _audio: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ToolCallIn {
+    #[serde(default)]
+    id: Option<String>,
+    function: FunctionCallIn,
+}
+
+#[derive(Deserialize)]
+struct FunctionCallIn {
+    name: String,
+    #[serde(default)]
+    arguments: String,
+}
+
+#[derive(Serialize)]
+struct TranscriptCall {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    name: String,
+    arguments: Value,
+}
+
+impl From<FunctionCallIn> for TranscriptCall {
+    fn from(call: FunctionCallIn) -> Self {
+        let arguments =
+            serde_json::from_str(&call.arguments).unwrap_or(Value::String(call.arguments));
+        Self {
+            id: None,
+            name: call.name,
+            arguments,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -57,6 +116,18 @@ struct TranscriptMessage {
     content: Zeroizing<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<TranscriptCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+}
+
+/// What `into_input` hands to the gateway.
+pub(super) struct ChatInput {
+    pub(super) model: String,
+    pub(super) input: RequestInput,
+    pub(super) stream: bool,
+    pub(super) tools: Option<ToolPlan>,
 }
 
 impl ChatRequest {
@@ -64,7 +135,7 @@ impl ChatRequest {
         self,
         max_cost: u64,
         web_mode: web::Mode,
-    ) -> Result<(String, RequestInput, bool), ApiError> {
+    ) -> Result<ChatInput, ApiError> {
         if self.n.is_some_and(|count| count != 1) {
             return Err(ApiError::invalid("Only one response is supported."));
         }
@@ -94,27 +165,54 @@ impl ChatRequest {
                 "The completion token limit must be between 1 and 4096.",
             ));
         }
-        let messages: Vec<_> = self
-            .messages
-            .into_iter()
-            .map(|message| {
-                let content = match message.content {
-                    Content::Text(text) => text,
-                    Content::Parts(parts) => {
-                        let mut joined = String::new();
-                        for TextPart::Text { text } in parts {
-                            joined.push_str(&text);
-                        }
-                        joined
+        let tools = ToolPlan::new(
+            self.tools,
+            self.tool_choice,
+            self.parallel_tool_calls,
+            self.functions,
+            self.function_call,
+        )?;
+        let mut messages = Vec::with_capacity(self.messages.len());
+        for message in self.messages {
+            let content = match message.content {
+                Some(Content::Text(text)) => text,
+                Some(Content::Parts(parts)) => {
+                    let mut joined = String::new();
+                    for TextPart::Text { text } in parts {
+                        joined.push_str(&text);
                     }
-                };
-                TranscriptMessage {
-                    role: message.role,
-                    content: Zeroizing::new(content),
-                    name: message.name,
+                    joined
                 }
-            })
-            .collect();
+                None if matches!(message.role, Role::Assistant) => String::new(),
+                None => {
+                    return Err(ApiError::invalid(
+                        "Only assistant messages may omit content.",
+                    ));
+                }
+            };
+            let mut tool_calls: Vec<TranscriptCall> = message
+                .tool_calls
+                .unwrap_or_default()
+                .into_iter()
+                .map(|call| TranscriptCall {
+                    id: call.id.clone(),
+                    ..call.function.into()
+                })
+                .collect();
+            tool_calls.extend(message.function_call.map(TranscriptCall::from));
+            if !tool_calls.is_empty() && !matches!(message.role, Role::Assistant) {
+                return Err(ApiError::invalid(
+                    "Only assistant messages carry tool calls.",
+                ));
+            }
+            messages.push(TranscriptMessage {
+                role: message.role,
+                content: Zeroizing::new(content),
+                name: message.name,
+                tool_calls,
+                tool_call_id: message.tool_call_id,
+            });
+        }
         if !messages
             .iter()
             .any(|message| matches!(message.role, Role::User) && !message.content.trim().is_empty())
@@ -125,7 +223,7 @@ impl ChatRequest {
         }
         let (turns, setup): (Vec<_>, Vec<_>) = messages
             .iter()
-            .partition(|message| matches!(message.role, Role::User | Role::Assistant));
+            .partition(|message| !matches!(message.role, Role::System | Role::Developer));
         let last_user = turns
             .iter()
             .rposition(|message| matches!(message.role, Role::User))
@@ -143,15 +241,19 @@ impl ChatRequest {
             .iter()
             .rfind(|message| matches!(message.role, Role::User))
             .map(|message| message.content.as_str());
-        let searched = self
-            .web_search_options
-            .as_ref()
-            .is_some_and(|v| !v.is_null())
-            || match web_mode {
-                web::Mode::Off => false,
-                web::Mode::On => true,
-                web::Mode::Auto => web::wants_web(question),
-            };
+        let asked_now = messages
+            .last()
+            .is_some_and(|message| matches!(message.role, Role::User));
+        let searched = asked_now
+            && (self
+                .web_search_options
+                .as_ref()
+                .is_some_and(|v| !v.is_null())
+                || match web_mode {
+                    web::Mode::Off => false,
+                    web::Mode::On => true,
+                    web::Mode::Auto => web::wants_web(question),
+                });
         let augment = prompt::Augment {
             web_query: searched.then(|| web::search_query(question, previous)),
             question: question.clone(),
@@ -159,13 +261,18 @@ impl ChatRequest {
         let prompt = if let [message] = messages.as_slice()
             && matches!(message.role, Role::User)
             && message.name.is_none()
+            && tools.is_none()
         {
             message.content.clone()
         } else {
             let transcript =
                 Zeroizing::new(serde_json::to_string(&messages).map_err(|_| ApiError::internal())?);
+            let instructions = match &tools {
+                Some(plan) => plan.instructions()?,
+                None => String::new(),
+            };
             Zeroizing::new(format!(
-                "Continue this conversation as the assistant. Return only the next assistant message.\n{}",
+                "{instructions}Continue this conversation as the assistant. Return only the next assistant message.\n{}",
                 transcript.as_str()
             ))
         };
@@ -174,9 +281,9 @@ impl ChatRequest {
                 "The formatted conversation exceeds the model context.",
             ));
         }
-        Ok((
-            self.model,
-            RequestInput {
+        Ok(ChatInput {
+            model: self.model,
+            input: RequestInput {
                 tier,
                 prompt,
                 max_tokens: tokens,
@@ -184,8 +291,9 @@ impl ChatRequest {
                 decision: None,
                 augment: Some(augment),
             },
-            self.stream == Some(true),
-        ))
+            stream: self.stream == Some(true),
+            tools,
+        })
     }
 }
 
@@ -200,11 +308,8 @@ fn compatible_option(name: &str, value: &Value) -> bool {
         }
         "user" | "safety_identifier" => value.is_string(),
         "store" | "logprobs" => value.as_bool() == Some(false),
-        // Tool calling is not served yet: a request that needs tools is refused, not answered in text.
-        "tools" | "functions" => value.as_array().is_some_and(Vec::is_empty),
-        "tool_choice" | "function_call" => matches!(value.as_str(), Some("none" | "auto")),
         "response_format" => value.get("type").and_then(Value::as_str) == Some("text"),
-        // Other options (stop, stream_options, metadata, parallel_tool_calls…) are hints the miner
+        // Other options (stop, stream_options, metadata…) are hints the miner
         // does not take; they are ignored so standard clients keep working.
         _ => true,
     }

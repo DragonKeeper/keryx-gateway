@@ -4,6 +4,7 @@ mod native;
 mod prompt;
 #[cfg(test)]
 mod tests;
+mod tools;
 mod web;
 
 pub(crate) use self::{prompt::Augment, web::Source as WebSource};
@@ -164,7 +165,12 @@ async fn chat_completion<B: Backend>(
             "Expected a JSON chat request with text messages.",
         )
     })?;
-    let (model, input, stream) = request.into_input(gateway.max_cost, gateway.web)?;
+    let chat::ChatInput {
+        model,
+        input,
+        stream,
+        tools,
+    } = request.into_input(gateway.max_cost, gateway.web)?;
     let key = request_key(&headers)?;
     let _permit = gateway.in_flight.try_acquire().map_err(|_| {
         ApiError::new(
@@ -188,10 +194,44 @@ async fn chat_completion<B: Backend>(
         .unwrap_or_default()
         .as_secs();
     let id = format!("chatcmpl-{}", completion.receipt.request_transaction_id);
-    let mut message = json!({ "role": "assistant", "content": completion.text });
+    let request_tx = &completion.receipt.request_transaction_id;
+    let called = tools
+        .as_ref()
+        .and_then(|plan| Some((plan.legacy, plan.read(&completion.text)?)));
+    let (mut message, finish) = match called {
+        Some((false, (before, calls))) => {
+            let calls: Vec<_> = calls
+                .into_iter()
+                .enumerate()
+                .map(|(index, (name, arguments))| {
+                    json!({
+                        "id": tools::call_id(request_tx, index), "type": "function",
+                        "function": { "name": name, "arguments": arguments },
+                    })
+                })
+                .collect();
+            (
+                json!({ "role": "assistant", "content": before, "tool_calls": calls }),
+                "tool_calls",
+            )
+        }
+        Some((true, (before, mut calls))) => {
+            let (name, arguments) = calls.swap_remove(0);
+            (
+                json!({ "role": "assistant", "content": before, "function_call": { "name": name, "arguments": arguments } }),
+                "function_call",
+            )
+        }
+        None => (
+            json!({ "role": "assistant", "content": completion.text }),
+            "stop",
+        ),
+    };
     let mut keryx = json!(completion.receipt);
     if let Some(sources) = &completion.sources {
-        message["annotations"] = citations(&completion.text, sources).into();
+        if let Some(text) = message["content"].as_str() {
+            message["annotations"] = citations(text, sources).into();
+        }
         keryx["web_sources"] = json!(sources);
     }
     let mut response = if stream {
@@ -203,10 +243,15 @@ async fn chat_completion<B: Backend>(
                 "keryx": keryx,
             })
         };
+        if let Some(calls) = message["tool_calls"].as_array_mut() {
+            for (index, call) in calls.iter_mut().enumerate() {
+                call["index"] = index.into();
+            }
+        }
         let body = format!(
             "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
             chunk(message, serde_json::Value::Null),
-            chunk(json!({}), json!("stop")),
+            chunk(json!({}), json!(finish)),
         );
         ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
     } else {
@@ -218,7 +263,7 @@ async fn chat_completion<B: Backend>(
             "choices": [{
                 "index": 0,
                 "message": message,
-                "finish_reason": "stop",
+                "finish_reason": finish,
             }],
             "keryx": keryx,
         }))

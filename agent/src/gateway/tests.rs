@@ -4,6 +4,7 @@ use std::{path::PathBuf, sync::Mutex};
 
 const TEST_KEY: &str = "gateway-fixture-key";
 const TEST_REPLY: &str = "This is a synthetic Keryx reply.";
+const TOOL_REPLY: &str = "Checking.\n```json\n{\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}},{\"name\":\"get_time\",\"arguments\":\"{}\"}]}\n```";
 const REQUEST_TX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
 type Observed = Arc<Mutex<Vec<(u8, u32, String, String)>>>;
@@ -37,9 +38,10 @@ impl Backend for Fixture {
             )
             .for_transaction(REQUEST_TX));
         }
+        let tools = input.prompt.starts_with("You can call tools.");
         Ok(Completion {
             sources: None,
-            text: TEST_REPLY.into(),
+            text: if tools { TOOL_REPLY } else { TEST_REPLY }.into(),
             receipt: Receipt {
                 network: "testnet-10".into(),
                 model_id: "a".repeat(64),
@@ -140,8 +142,13 @@ async fn validates_authentication_and_unsupported_requests_before_preparation() 
         ("max_tokens", json!(4097)),
         (
             "tools",
-            json!([{"type":"function","function":{"name":"send"}}]),
+            json!([{"type":"function","function":{"name":"send money"}}]),
         ),
+        (
+            "tool_choice",
+            json!({"type":"function","function":{"name":"missing"}}),
+        ),
+        ("tool_choice", json!("required")),
     ] {
         let mut input = request.clone();
         input[field] = value;
@@ -299,4 +306,136 @@ fn cites_web_sources_by_character_offset() {
     assert_eq!(notes[0]["url_citation"]["end_index"], 14);
     assert_eq!(notes[1]["url_citation"]["start_index"], 23);
     assert_eq!(notes[1]["url_citation"]["end_index"], 26);
+}
+
+fn weather_tools() -> Value {
+    json!([
+        {"type":"function","function":{"name":"get_weather","description":"Weather of a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+        {"type":"function","function":{"name":"get_time","parameters":{"type":"object","properties":{}}}}
+    ])
+}
+
+async fn post(base: &str, body: Value) -> reqwest::Response {
+    crate::relay_client()
+        .unwrap()
+        .post(format!("{base}/chat/completions"))
+        .bearer_auth(TEST_KEY)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn returns_tool_calls_and_accepts_their_results() {
+    let (base, seen, server) = start_fixture().await;
+    let payload: Value = post(
+        &base,
+        json!({"model":"keryx-t2","tools":weather_tools(),"tool_choice":"required",
+               "messages":[{"role":"user","content":"Weather in Paris?"}]}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let choice = &payload["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    assert_eq!(choice["message"]["content"], "Checking.");
+    let calls = choice["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["type"], "function");
+    assert_eq!(calls[0]["id"], tools::call_id(REQUEST_TX, 0));
+    assert_eq!(calls[0]["function"]["name"], "get_weather");
+    assert_eq!(calls[0]["function"]["arguments"], "{\"city\":\"Paris\"}");
+    assert_eq!(calls[1]["function"]["arguments"], "{}");
+    {
+        let seen = seen.lock().unwrap();
+        let prompt = &seen[0].2;
+        assert!(prompt.contains("\"name\":\"get_weather\",\"description\":\"Weather of a city\""));
+        assert!(prompt.contains("You must call at least one tool in this reply."));
+    }
+
+    let follow_up: Value = post(
+        &base,
+        json!({"model":"keryx-t2","tools":weather_tools(),"parallel_tool_calls":false,
+               "messages":[
+                   {"role":"user","content":"Weather in Paris?"},
+                   {"role":"assistant","content":null,"refusal":null,"annotations":[],"tool_calls":[
+                       {"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+                   {"role":"tool","tool_call_id":"call_1","content":"18 C, sunny"}
+               ]}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        follow_up["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    {
+        let seen = seen.lock().unwrap();
+        let prompt = &seen[1].2;
+        assert!(prompt.contains("Call at most one tool per reply."));
+        assert!(prompt.contains("\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}]"));
+        assert!(prompt.contains(
+            "{\"role\":\"tool\",\"content\":\"18 C, sunny\",\"tool_call_id\":\"call_1\"}"
+        ));
+    }
+
+    let plain: Value = post(
+        &base,
+        json!({"model":"keryx-t2","tools":weather_tools(),"tool_choice":"none",
+               "messages":[{"role":"user","content":"Hi."}]}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(plain["choices"][0]["finish_reason"], "stop");
+    assert_eq!(plain["choices"][0]["message"]["content"], TEST_REPLY);
+    assert_eq!(seen.lock().unwrap()[2].2, "Hi.");
+    server.abort();
+}
+
+#[tokio::test]
+async fn streams_tool_calls_and_serves_legacy_functions() {
+    let (base, _, server) = start_fixture().await;
+    let body = post(
+        &base,
+        json!({"model":"keryx-t2","stream":true,"tools":weather_tools(),
+               "messages":[{"role":"user","content":"Weather?"}]}),
+    )
+    .await
+    .text()
+    .await
+    .unwrap();
+    let chunks: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let delta = &chunks[0]["choices"][0]["delta"];
+    assert_eq!(delta["tool_calls"][1]["index"], 1);
+    assert_eq!(delta["tool_calls"][1]["function"]["name"], "get_time");
+    assert_eq!(chunks[1]["choices"][0]["finish_reason"], "tool_calls");
+
+    let legacy: Value = post(
+        &base,
+        json!({"model":"keryx-t2","functions":[{"name":"get_weather","parameters":{"type":"object"}},{"name":"get_time"}],
+               "messages":[{"role":"user","content":"Weather?"}]}),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let choice = &legacy["choices"][0];
+    assert_eq!(choice["finish_reason"], "function_call");
+    assert_eq!(choice["message"]["function_call"]["name"], "get_weather");
+    assert!(choice["message"].get("tool_calls").is_none());
+    server.abort();
 }

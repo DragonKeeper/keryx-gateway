@@ -1,0 +1,263 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::ApiError;
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(super) enum ToolSpec {
+    Function { function: FunctionSpec },
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct FunctionSpec {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parameters: Option<Value>,
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
+    strict: Option<bool>,
+}
+
+/// A tool name and its arguments as a JSON object string.
+pub(super) type Call = (String, String);
+
+enum Choice {
+    Auto,
+    Required,
+    Named(String),
+}
+
+/// The tools a request offers and how the answer is read back.
+pub(super) struct ToolPlan {
+    functions: Vec<FunctionSpec>,
+    choice: Choice,
+    parallel: bool,
+    pub(super) legacy: bool,
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn named(value: &Value) -> Option<String> {
+    value
+        .get("function")
+        .unwrap_or(value)
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+impl ToolPlan {
+    /// The plan for a request, `None` when no tool may be called.
+    pub(super) fn new(
+        tools: Option<Vec<ToolSpec>>,
+        tool_choice: Option<Value>,
+        parallel: Option<bool>,
+        functions: Option<Vec<FunctionSpec>>,
+        function_call: Option<Value>,
+    ) -> Result<Option<Self>, ApiError> {
+        let legacy = tools.is_none() && functions.is_some();
+        let (specs, choice, choice_param) = if legacy {
+            (
+                functions.unwrap_or_default(),
+                function_call,
+                "function_call",
+            )
+        } else {
+            if functions.is_some() || function_call.is_some() {
+                return Err(ApiError::invalid(
+                    "Use tools and tool_choice, or functions and function_call, not both.",
+                ));
+            }
+            let specs = tools
+                .unwrap_or_default()
+                .into_iter()
+                .map(|ToolSpec::Function { function }| function)
+                .collect();
+            (specs, tool_choice, "tool_choice")
+        };
+        if specs.len() > 128 {
+            return Err(ApiError::invalid("At most 128 tools are supported."));
+        }
+        for spec in &specs {
+            if !valid_name(&spec.name) {
+                return Err(ApiError::invalid(
+                    "Tool names must be 1 to 64 letters, digits, underscores or dashes.",
+                ));
+            }
+            if spec.parameters.as_ref().is_some_and(|p| !p.is_object()) {
+                return Err(ApiError::invalid(
+                    "Tool parameters must be a JSON schema object.",
+                ));
+            }
+        }
+        let choice = match choice.as_ref() {
+            None | Some(Value::Null) => Choice::Auto,
+            Some(Value::String(mode)) => match mode.as_str() {
+                "auto" => Choice::Auto,
+                "none" => return Ok(None),
+                "required" if !legacy => Choice::Required,
+                _ => return Err(ApiError::unsupported(choice_param.to_owned())),
+            },
+            Some(value) => match named(value) {
+                Some(name) if specs.iter().any(|spec| spec.name == name) => Choice::Named(name),
+                _ => return Err(ApiError::unsupported(choice_param.to_owned())),
+            },
+        };
+        if specs.is_empty() {
+            return match choice {
+                Choice::Auto => Ok(None),
+                _ => Err(ApiError::unsupported(choice_param.to_owned())),
+            };
+        }
+        Ok(Some(Self {
+            functions: specs,
+            choice,
+            parallel: parallel.unwrap_or(true) && !legacy,
+            legacy,
+        }))
+    }
+
+    /// Instructions placed before the conversation.
+    pub(super) fn instructions(&self) -> Result<String, ApiError> {
+        let list = serde_json::to_string(&self.functions).map_err(|_| ApiError::internal())?;
+        let mut out = format!(
+            "You can call tools. Available tools, with their arguments as JSON schemas:\n{list}\n\n\
+             To call tools, reply with only this JSON object and nothing else:\n\
+             {{\"tool_calls\":[{{\"name\":\"<tool name>\",\"arguments\":{{<arguments that match the tool's schema>}}}}]}}\n\
+             Tool results come back in messages with the role \"tool\". \
+             When no tool is needed, or the results answer the question, reply with the final answer in plain text.\n"
+        );
+        if !self.parallel {
+            out.push_str("Call at most one tool per reply.\n");
+        }
+        match &self.choice {
+            Choice::Auto => {}
+            Choice::Required => out.push_str("You must call at least one tool in this reply.\n"),
+            Choice::Named(name) => out.push_str(&format!(
+                "You must call the tool \"{name}\" in this reply.\n"
+            )),
+        }
+        out.push('\n');
+        Ok(out)
+    }
+
+    /// Tool calls in the answer, with the text before them; `None` when the answer is plain text.
+    pub(super) fn read(&self, text: &str) -> Option<(Option<String>, Vec<Call>)> {
+        let start = text.find("\"tool_calls\"")?;
+        let open = text[..start].rfind('{')?;
+        let mut stream = serde_json::Deserializer::from_str(&text[open..]).into_iter::<Value>();
+        let object = stream.next()?.ok()?;
+        let mut calls = Vec::new();
+        for call in object.get("tool_calls")?.as_array()? {
+            let call = call.get("function").unwrap_or(call);
+            let name = call.get("name")?.as_str()?;
+            if !self.functions.iter().any(|spec| spec.name == name) {
+                return None;
+            }
+            let arguments = match call.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::String(raw)) => serde_json::from_str(raw).ok()?,
+                Some(value) => value.clone(),
+            };
+            if !arguments.is_object() {
+                return None;
+            }
+            calls.push((name.to_owned(), arguments.to_string()));
+        }
+        if calls.is_empty() {
+            return None;
+        }
+        if !self.parallel {
+            calls.truncate(1);
+        }
+        let before = text[..open].trim();
+        let before = before
+            .strip_suffix("```json")
+            .or_else(|| before.strip_suffix("```"))
+            .unwrap_or(before)
+            .trim();
+        Some(((!before.is_empty()).then(|| before.to_owned()), calls))
+    }
+}
+
+/// A stable call id: retries of the same request return the same ids.
+pub(super) fn call_id(request_transaction_id: &str, index: usize) -> String {
+    let mut digest = Sha256::new();
+    digest.update(request_transaction_id.as_bytes());
+    digest.update((index as u64).to_le_bytes());
+    format!("call_{}", &hex::encode(digest.finalize())[..24])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(parallel: bool) -> ToolPlan {
+        let tools = serde_json::from_value(json!([
+            {"type":"function","function":{"name":"search"}},
+            {"type":"function","function":{"name":"fetch"}}
+        ]))
+        .unwrap();
+        ToolPlan::new(Some(tools), None, Some(parallel), None, None)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn reads_calls_and_leaves_text_alone() {
+        let all = plan(true);
+        assert!(all.read("The answer is 42.").is_none());
+        assert!(
+            all.read("{\"tool_calls\":[{\"name\":\"delete\",\"arguments\":{}}]}")
+                .is_none()
+        );
+        assert!(
+            all.read("{\"tool_calls\":[{\"name\":\"search\",\"arguments\":[1]}]}")
+                .is_none()
+        );
+        assert!(all.read("{\"tool_calls\":[]}").is_none());
+        let (before, calls) = all
+            .read("{\"tool_calls\":[{\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":1}\"}},{\"name\":\"fetch\"}]} trailing")
+            .unwrap();
+        assert_eq!(before, None);
+        assert_eq!(
+            calls,
+            vec![
+                ("search".into(), "{\"q\":1}".into()),
+                ("fetch".into(), "{}".into())
+            ]
+        );
+        let (_, one) = plan(false)
+            .read("```json\n{\"tool_calls\":[{\"name\":\"search\"},{\"name\":\"fetch\"}]}\n```")
+            .unwrap();
+        assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn none_and_empty_tools_disable_calling() {
+        let tools = || {
+            serde_json::from_value(json!([{"type":"function","function":{"name":"search"}}]))
+                .unwrap()
+        };
+        assert!(
+            ToolPlan::new(Some(tools()), Some(json!("none")), None, None, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ToolPlan::new(Some(Vec::new()), None, None, None, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(ToolPlan::new(Some(tools()), Some(json!("sometimes")), None, None, None).is_err());
+    }
+}

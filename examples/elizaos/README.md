@@ -25,6 +25,8 @@ The gateway defaults to `127.0.0.1:8788` and holds the demo wallet's local lock 
 
 Every chat prompt starts with the current UTC date. `KERYX_GATEWAY_WEB` adds web search results: `off` (default), `auto` (messages that need current information) or `on` (every message). A request with `web_search_options` always searches. The search query goes in clear to `KERYX_GATEWAY_WEB_ENDPOINT` (default `https://keryx-labs.com/web/search`); the prompt stays sealed. Sources come back in `message.annotations` (`url_citation`) and `keryx.web_sources`.
 
+Tool calling follows the OpenAI format: `tools`, `tool_choice` (`auto`, `none`, `required` or a named function), `parallel_tool_calls`, assistant `tool_calls` and `tool` messages, and the older `functions` / `function_call`. The model is asked to reply with a JSON tool call; the gateway returns it as `tool_calls` with `finish_reason: "tool_calls"`. An answer that names an unknown tool or is not valid JSON comes back as plain text.
+
 ## Run the ElizaOS demo
 
 In another terminal, set `OPENAI_API_KEY` to the gateway token. The included script uses the published ElizaOS model plugin at version 2.0.5.
