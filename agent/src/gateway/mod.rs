@@ -2,6 +2,8 @@ mod chat;
 mod decide;
 mod language;
 mod native;
+#[cfg(test)]
+mod plugin_fixture;
 mod prompt;
 #[cfg(test)]
 mod tests;

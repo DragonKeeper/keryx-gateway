@@ -14,3 +14,5 @@
 .env
 .env.*
 *.exe
+/plugins/elizaos/node_modules/
+/plugins/elizaos/dist/

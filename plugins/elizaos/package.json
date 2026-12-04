@@ -1,0 +1,31 @@
+{
+  "name": "@keryx/plugin-keryx",
+  "version": "0.1.0",
+  "description": "ElizaOS plugin: open models served by Keryx miners, paid in KRX from the agent's wallet",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" }
+  },
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^2.4.0",
+    "@noble/curves": "^2.2.0",
+    "@noble/hashes": "^2.2.0",
+    "@scure/bip32": "^2.0.1",
+    "@scure/bip39": "^2.0.1"
+  },
+  "peerDependencies": {
+    "@elizaos/core": "^2.0.5"
+  },
+  "devDependencies": {
+    "@elizaos/core": "2.0.5",
+    "@types/node": "^20.0.0",
+    "typescript": "^5.6.0"
+  }
+}
