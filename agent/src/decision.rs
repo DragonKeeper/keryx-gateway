@@ -33,6 +33,16 @@ pub(crate) struct DecisionInput {
 }
 
 impl DecisionInput {
+    pub(crate) fn text_parts(&self) -> impl Iterator<Item = &str> {
+        [self.state.as_str(), self.instructions.as_str()]
+            .into_iter()
+            .chain(
+                self.options
+                    .iter()
+                    .flat_map(|option| [option.key.as_str(), option.description.as_str()]),
+            )
+    }
+
     pub(crate) fn encode(&self, max_prompt: usize) -> Result<Zeroizing<Vec<u8>>> {
         ensure!(
             !self.options.is_empty() && self.options.len() <= MAX_OPTIONS,

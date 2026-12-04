@@ -1,3 +1,4 @@
+mod content_guard;
 mod decision;
 mod gateway;
 mod node;
@@ -63,6 +64,19 @@ impl Config {
     }
 }
 
+const BYTES_PER_TOKEN: usize = 3;
+
+/// Longest chat prompt, in bytes, sent for `tier` under `max_tokens`.
+pub(crate) fn chat_prompt_limit(tier: u8, max_tokens: u32) -> usize {
+    keryx_consensus_core::config::params::safe_prompt_len(
+        tier,
+        max_tokens,
+        keryx_consensus_core::config::params::Lineup::H18,
+    )
+    .unwrap_or_default() as usize
+        * BYTES_PER_TOKEN
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RequestInput {
@@ -73,6 +87,22 @@ pub(crate) struct RequestInput {
     max_cost: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision: Option<DecisionInput>,
+    #[serde(skip)]
+    augment: Option<gateway::Augment>,
+}
+
+impl RequestInput {
+    fn ensure_allowed(&self) -> Result<()> {
+        let parts: Vec<&str> = std::iter::once(self.prompt.as_str())
+            .chain(self.decision.iter().flat_map(DecisionInput::text_parts))
+            .collect();
+        let text = Zeroizing::new(parts.join("\n"));
+        ensure!(
+            !content_guard::is_blocked(&text, &[]),
+            content_guard::BLOCKED_MESSAGE
+        );
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,6 +116,8 @@ pub(crate) struct LocalRequest {
     prepare_key: Option<String>,
     #[serde(default)]
     prepare_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    web_sources: Option<Vec<gateway::WebSource>>,
 }
 
 #[derive(Serialize)]
@@ -259,6 +291,7 @@ pub async fn run_agent() -> Result<()> {
             std::io::stdin().take(262_145).read_to_end(&mut bytes)?;
             ensure!(bytes.len() <= 262_144, "input too large");
             let input: RequestInput = serde_json::from_slice(&bytes)?;
+            input.ensure_allowed()?;
             let expected_model = args
                 .get(2)
                 .map(|id| id.parse::<RpcHash>())
@@ -342,7 +375,9 @@ pub async fn run_agent() -> Result<()> {
                 max_cost: args[3].parse().context("invalid spending cap in sompi")?,
                 max_tokens,
                 decision,
+                augment: None,
             };
+            input.ensure_allowed()?;
             let wallet = store.wallet(config.network, false)?;
             let reserved = store.reserved(&config.network.to_string())?;
             let node = Node::connect(&config, wallet).await?;

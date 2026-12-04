@@ -1,7 +1,12 @@
 mod chat;
+mod language;
 mod native;
+mod prompt;
 #[cfg(test)]
 mod tests;
+mod web;
+
+pub(crate) use self::{prompt::Augment, web::Source as WebSource};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -63,21 +68,24 @@ struct Receipt {
 struct Completion {
     text: String,
     receipt: Receipt,
+    sources: Option<Vec<WebSource>>,
 }
 
 struct Gateway<B> {
     backend: B,
     api_key: Zeroizing<String>,
     max_cost: u64,
+    web: web::Mode,
     in_flight: Semaphore,
 }
 
 impl<B: Backend> Gateway<B> {
-    fn router(backend: B, api_key: Zeroizing<String>, max_cost: u64) -> Router {
+    fn router(backend: B, api_key: Zeroizing<String>, max_cost: u64, web: web::Mode) -> Router {
         let state = Arc::new(Self {
             backend,
             api_key,
             max_cost,
+            web,
             in_flight: Semaphore::new(4),
         });
         Router::new()
@@ -156,7 +164,7 @@ async fn chat_completion<B: Backend>(
             "Expected a JSON chat request with text messages.",
         )
     })?;
-    let (model, input, stream) = request.into_input(gateway.max_cost)?;
+    let (model, input, stream) = request.into_input(gateway.max_cost, gateway.web)?;
     let key = request_key(&headers)?;
     let _permit = gateway.in_flight.try_acquire().map_err(|_| {
         ApiError::new(
@@ -180,21 +188,24 @@ async fn chat_completion<B: Backend>(
         .unwrap_or_default()
         .as_secs();
     let id = format!("chatcmpl-{}", completion.receipt.request_transaction_id);
+    let mut message = json!({ "role": "assistant", "content": completion.text });
+    let mut keryx = json!(completion.receipt);
+    if let Some(sources) = &completion.sources {
+        message["annotations"] = citations(&completion.text, sources).into();
+        keryx["web_sources"] = json!(sources);
+    }
     let mut response = if stream {
         // Keryx answers in one piece: the stream carries the whole answer in a single chunk.
         let chunk = |delta: serde_json::Value, finish: serde_json::Value| {
             json!({
                 "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
                 "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
-                "keryx": completion.receipt,
+                "keryx": keryx,
             })
         };
         let body = format!(
             "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-            chunk(
-                json!({ "role": "assistant", "content": completion.text }),
-                serde_json::Value::Null
-            ),
+            chunk(message, serde_json::Value::Null),
             chunk(json!({}), json!("stop")),
         );
         ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
@@ -206,10 +217,10 @@ async fn chat_completion<B: Backend>(
             "model": model,
             "choices": [{
                 "index": 0,
-                "message": { "role": "assistant", "content": completion.text },
+                "message": message,
                 "finish_reason": "stop",
             }],
-            "keryx": completion.receipt,
+            "keryx": keryx,
         }))
         .into_response()
     };
@@ -219,6 +230,35 @@ async fn chat_completion<B: Backend>(
         Some(&completion.receipt.request_transaction_id),
     );
     Ok(response)
+}
+
+/// `url_citation` annotations for the `[n]` markers of an answer, in character offsets.
+fn citations(text: &str, sources: &[WebSource]) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let mut chars = 0;
+    let mut last = 0;
+    for (at, marker) in text.match_indices('[') {
+        let Some(len) = text[at + 1..].find(']') else {
+            continue;
+        };
+        let Some(source) = text[at + 1..at + 1 + len]
+            .parse::<usize>()
+            .ok()
+            .filter(|_| len <= 2)
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| sources.get(n))
+        else {
+            continue;
+        };
+        chars += text[last..at].chars().count();
+        last = at;
+        let end = chars + marker.len() + len + 1;
+        out.push(json!({
+            "type": "url_citation",
+            "url_citation": { "start_index": chars, "end_index": end, "url": source.url, "title": source.title },
+        }));
+    }
+    out
 }
 
 fn request_key(headers: &HeaderMap) -> Result<String, ApiError> {
@@ -289,6 +329,14 @@ impl ApiError {
         error
     }
 
+    fn content_policy() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "content_policy_violation",
+            crate::content_guard::BLOCKED_MESSAGE,
+        )
+    }
+
     fn internal() -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -340,7 +388,7 @@ pub async fn run_gateway() -> anyhow::Result<()> {
     match env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
             println!(
-                "keryx-gateway serves text chat on /v1/chat/completions.\nSet KERYX_GATEWAY_API_KEY, KERYX_GATEWAY_MAX_COST_SOMPI and KERYX_AGENT_DATA_DIR. KERYX_GATEWAY_DAILY_LIMIT_SOMPI caps the daily spending. Set KERYX_API_URL to submit through a Keryx relay instead of the node. See the ElizaOS example for configuration."
+                "keryx-gateway serves text chat on /v1/chat/completions.\nSet KERYX_GATEWAY_API_KEY, KERYX_GATEWAY_MAX_COST_SOMPI and KERYX_AGENT_DATA_DIR. KERYX_GATEWAY_DAILY_LIMIT_SOMPI caps the daily spending. Set KERYX_API_URL to submit through a Keryx relay instead of the node. KERYX_GATEWAY_WEB=off|auto|on attaches web search results (off by default; a request with web_search_options always searches) through KERYX_GATEWAY_WEB_ENDPOINT. See the ElizaOS example for configuration."
             );
             return Ok(());
         }
@@ -388,6 +436,18 @@ pub async fn run_gateway() -> anyhow::Result<()> {
         Some(_) => Some(crate::relay_base()?),
         None => None,
     };
+    let web_mode = match env::var("KERYX_GATEWAY_WEB") {
+        Ok(value) => {
+            web::Mode::parse(&value).context("KERYX_GATEWAY_WEB must be off, auto or on")?
+        }
+        Err(_) => web::Mode::Off,
+    };
+    let web_endpoint =
+        env::var("KERYX_GATEWAY_WEB_ENDPOINT").unwrap_or_else(|_| web::DEFAULT_ENDPOINT.to_owned());
+    ensure!(
+        web_endpoint.starts_with("https://") || web_endpoint.starts_with("http://"),
+        "KERYX_GATEWAY_WEB_ENDPOINT must be an http(s) URL"
+    );
     let daily_limit = env::var("KERYX_GATEWAY_DAILY_LIMIT_SOMPI")
         .ok()
         .map(|value| value.parse::<u64>())
@@ -398,12 +458,17 @@ pub async fn run_gateway() -> anyhow::Result<()> {
         relay,
         Duration::from_secs(wait),
         daily_limit,
+        web_endpoint,
     )
     .await?;
     eprintln!(
         "Keryx Gateway listening on http://{}",
         listener.local_addr()?
     );
-    axum::serve(listener, Gateway::router(backend, api_key, max_cost)).await?;
+    axum::serve(
+        listener,
+        Gateway::router(backend, api_key, max_cost, web_mode),
+    )
+    .await?;
     Ok(())
 }

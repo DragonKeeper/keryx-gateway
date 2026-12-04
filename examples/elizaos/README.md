@@ -23,6 +23,8 @@ cargo run --locked --manifest-path agent/Cargo.toml --bin keryx-gateway
 
 The gateway defaults to `127.0.0.1:8788` and holds the demo wallet's local lock for its lifetime. Set `KERYX_GATEWAY_ADDR` to choose a different listen address. `KERYX_GATEWAY_WAIT_SECONDS` controls the wait for an answer and defaults to 120 seconds. `KERYX_GATEWAY_DAILY_LIMIT_SOMPI` caps the total spent per UTC day.
 
+Every chat prompt starts with the current UTC date. `KERYX_GATEWAY_WEB` adds web search results: `off` (default), `auto` (messages that need current information) or `on` (every message). A request with `web_search_options` always searches. The search query goes in clear to `KERYX_GATEWAY_WEB_ENDPOINT` (default `https://keryx-labs.com/web/search`); the prompt stays sealed. Sources come back in `message.annotations` (`url_citation`) and `keryx.web_sources`.
+
 ## Run the ElizaOS demo
 
 In another terminal, set `OPENAI_API_KEY` to the gateway token. The included script uses the published ElizaOS model plugin at version 2.0.5.

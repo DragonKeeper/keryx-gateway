@@ -18,7 +18,8 @@ use keryx_consensus_core::{
     },
 };
 use keryx_inference::{
-    INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE, seal_request,
+    INFERENCE_VAULT_SCRIPT, MAX_PRIVATE_RECIPIENTS, MIN_AI_REQUEST_PRIORITY_FEE,
+    max_private_prompt_len, seal_request,
 };
 use keryx_rpc_core::{
     GetBlocksResponse, GetServerInfoResponse, GetServiceProvidersResponse, RpcHash, RpcResult,
@@ -138,6 +139,11 @@ impl Node {
         extra.sort_by_cached_key(|key| (private_cohort_rank(&seed, key), *key));
         extra.truncate(MAX_PRIVATE_RECIPIENTS.saturating_sub(recipients.len()));
         recipients.extend(extra);
+        let prompt = if is_decision_model(&model) {
+            prompt
+        } else {
+            fit_payload(prompt, recipients.len())?
+        };
         let (payload, secret) =
             seal_request(model, input.max_tokens, reward, fee, &prompt, &recipients)?;
         let tx = sign_request(
@@ -156,6 +162,7 @@ impl Node {
             cost_sompi: reward + fee,
             prepare_key: None,
             prepare_fingerprint: None,
+            web_sources: None,
         })
     }
 
@@ -285,10 +292,32 @@ fn request_prompt(
         "max_tokens must be between 1 and {AI_REQUEST_MAX_TOKENS_CAP}"
     );
     ensure!(
-        !input.prompt.trim().is_empty() && input.prompt.len() <= max_prompt,
+        !input.prompt.trim().is_empty()
+            && input.prompt.len() <= crate::chat_prompt_limit(input.tier, input.max_tokens),
         "the prompt must be non-empty and fit the model's context"
     );
     Ok(Zeroizing::new(input.prompt.as_bytes().to_vec()))
+}
+
+const COMPRESSED_PROMPT_MAGIC: [u8; 4] = [0x00, b'K', b'Z', 0x01];
+
+/// The prompt as sealed for `recipients`: raw DEFLATE behind the magic when it does not fit as is.
+fn fit_payload(prompt: Zeroizing<Vec<u8>>, recipients: usize) -> Result<Zeroizing<Vec<u8>>> {
+    use std::io::Write;
+    let room = max_private_prompt_len(recipients);
+    if prompt.len() <= room {
+        return Ok(prompt);
+    }
+    let mut packed = Vec::with_capacity(prompt.len());
+    packed.extend_from_slice(&COMPRESSED_PROMPT_MAGIC);
+    let mut encoder = flate2::write::DeflateEncoder::new(packed, flate2::Compression::best());
+    encoder.write_all(&prompt)?;
+    let packed = Zeroizing::new(encoder.finish()?);
+    ensure!(
+        packed.len() <= room,
+        "the prompt does not fit the request, even compressed"
+    );
+    Ok(packed)
 }
 
 fn sign_request(
@@ -441,6 +470,7 @@ mod tests {
             cost_sompi: reward + fee,
             prepare_key: None,
             prepare_fingerprint: None,
+            web_sources: None,
         };
         let opened = open_request(
             &AiRequestPayload::deserialize(&request.transaction.payload).unwrap(),
@@ -556,5 +586,34 @@ mod tests {
             })
         );
         assert!(answer.get("text").is_none());
+    }
+
+    #[test]
+    fn compresses_prompts_past_the_payload_room() {
+        use std::io::Read;
+        let room = max_private_prompt_len(MAX_PRIVATE_RECIPIENTS);
+        let short = Zeroizing::new(b"short".to_vec());
+        assert_eq!(
+            *fit_payload(short, MAX_PRIVATE_RECIPIENTS).unwrap(),
+            b"short"
+        );
+        let long = "Entrée 41 — le code est ORCHIDÉE-7319. "
+            .repeat(3_000)
+            .into_bytes();
+        assert!(long.len() > room);
+        let packed = fit_payload(Zeroizing::new(long.clone()), MAX_PRIVATE_RECIPIENTS).unwrap();
+        assert!(packed.len() <= room);
+        let body = packed.strip_prefix(&COMPRESSED_PROMPT_MAGIC[..]).unwrap();
+        let mut inflated = Vec::new();
+        flate2::read::DeflateDecoder::new(body)
+            .read_to_end(&mut inflated)
+            .unwrap();
+        assert_eq!(inflated, long);
+        let mut noise = vec![0; room + 1];
+        rand::RngCore::fill_bytes(
+            &mut <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(7),
+            &mut noise,
+        );
+        assert!(fit_payload(Zeroizing::new(noise), MAX_PRIVATE_RECIPIENTS).is_err());
     }
 }

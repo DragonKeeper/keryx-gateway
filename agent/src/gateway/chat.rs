@@ -1,12 +1,11 @@
-use crate::RequestInput;
+use crate::{RequestInput, content_guard};
 use keryx_consensus_core::collateral::AI_REQUEST_MAX_TOKENS_CAP;
-use keryx_consensus_core::config::params::{Lineup, safe_prompt_len};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
-use super::ApiError;
+use super::{ApiError, prompt, web};
 
 #[derive(Deserialize)]
 pub(super) struct ChatRequest {
@@ -16,6 +15,7 @@ pub(super) struct ChatRequest {
     max_completion_tokens: Option<u32>,
     stream: Option<bool>,
     n: Option<u32>,
+    web_search_options: Option<Value>,
     #[serde(flatten)]
     options: BTreeMap<String, Value>,
 }
@@ -63,6 +63,7 @@ impl ChatRequest {
     pub(super) fn into_input(
         self,
         max_cost: u64,
+        web_mode: web::Mode,
     ) -> Result<(String, RequestInput, bool), ApiError> {
         if self.n.is_some_and(|count| count != 1) {
             return Err(ApiError::invalid("Only one response is supported."));
@@ -122,6 +123,39 @@ impl ChatRequest {
                 "Provide at least one non-empty user message.",
             ));
         }
+        let (turns, setup): (Vec<_>, Vec<_>) = messages
+            .iter()
+            .partition(|message| matches!(message.role, Role::User | Role::Assistant));
+        let last_user = turns
+            .iter()
+            .rposition(|message| matches!(message.role, Role::User))
+            .unwrap_or_default();
+        let context: Vec<&str> = setup
+            .iter()
+            .chain(&turns[last_user.saturating_sub(6)..last_user])
+            .map(|message| message.content.as_str())
+            .collect();
+        let question = &turns[last_user].content;
+        if content_guard::is_blocked(question, &context) {
+            return Err(ApiError::content_policy());
+        }
+        let previous = turns[..last_user]
+            .iter()
+            .rfind(|message| matches!(message.role, Role::User))
+            .map(|message| message.content.as_str());
+        let searched = self
+            .web_search_options
+            .as_ref()
+            .is_some_and(|v| !v.is_null())
+            || match web_mode {
+                web::Mode::Off => false,
+                web::Mode::On => true,
+                web::Mode::Auto => web::wants_web(question),
+            };
+        let augment = prompt::Augment {
+            web_query: searched.then(|| web::search_query(question, previous)),
+            question: question.clone(),
+        };
         let prompt = if let [message] = messages.as_slice()
             && matches!(message.role, Role::User)
             && message.name.is_none()
@@ -135,8 +169,7 @@ impl ChatRequest {
                 transcript.as_str()
             ))
         };
-        let limit = safe_prompt_len(tier, tokens, Lineup::H18).unwrap_or_default() as usize;
-        if prompt.len() > limit {
+        if prompt.len() + prompt::DATE_RESERVE > crate::chat_prompt_limit(tier, tokens) {
             return Err(ApiError::invalid(
                 "The formatted conversation exceeds the model context.",
             ));
@@ -149,6 +182,7 @@ impl ChatRequest {
                 max_tokens: tokens,
                 max_cost,
                 decision: None,
+                augment: Some(augment),
             },
             self.stream == Some(true),
         ))

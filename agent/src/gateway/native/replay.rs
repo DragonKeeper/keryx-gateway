@@ -140,6 +140,7 @@ fn input(text: &str, max_cost: u64) -> RequestInput {
         max_cost,
         prompt: Zeroizing::new(text.to_owned()),
         decision: None,
+        augment: None,
     }
 }
 
@@ -201,6 +202,7 @@ async fn prepares_and_decrypts_a_native_h18_request_and_reuses_it_after_restart(
         Some(relay_url.clone()),
         Duration::from_secs(8),
         None,
+        String::new(),
     )
     .await
     .unwrap();
@@ -218,9 +220,15 @@ async fn prepares_and_decrypts_a_native_h18_request_and_reuses_it_after_restart(
     assert_eq!(paid.receipt.cost_sompi, COST);
     drop(first);
 
-    let second = NativeBackend::connect(config(), Some(relay_url), Duration::from_secs(8), None)
-        .await
-        .unwrap();
+    let second = NativeBackend::connect(
+        config(),
+        Some(relay_url),
+        Duration::from_secs(8),
+        None,
+        String::new(),
+    )
+    .await
+    .unwrap();
     let resumed = second
         .complete(input(PROMPT, COST), "stable-key")
         .await

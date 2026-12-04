@@ -60,6 +60,7 @@ pub(super) struct NativeBackend {
     wait: Duration,
     data_dir: PathBuf,
     daily_limit: Option<u64>,
+    web_endpoint: String,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +90,7 @@ impl NativeBackend {
         relay: Option<String>,
         wait: Duration,
         daily_limit: Option<u64>,
+        web_endpoint: String,
     ) -> anyhow::Result<Self> {
         let client = relay_client()?;
         let store = Store::open(&config.data_dir)?;
@@ -105,6 +107,7 @@ impl NativeBackend {
             wait,
             data_dir: config.data_dir,
             daily_limit,
+            web_endpoint,
         })
     }
 
@@ -138,7 +141,7 @@ impl NativeBackend {
     /// The saved request for this key, or a newly signed one. The flag is true for a new request.
     async fn signed_request(
         &self,
-        input: RequestInput,
+        mut input: RequestInput,
         idempotency_key: &str,
     ) -> Result<(LocalRequest, bool), ApiError> {
         let mut key = Sha256::new();
@@ -149,6 +152,10 @@ impl NativeBackend {
         digest.update([input.tier]);
         digest.update(input.max_tokens.to_le_bytes());
         digest.update(input.prompt.as_bytes());
+        if let Some(query) = input.augment.as_ref().and_then(|a| a.web_query.as_ref()) {
+            digest.update(b"\0web\0");
+            digest.update(query.as_bytes());
+        }
         let fingerprint = hex::encode(digest.finalize());
 
         // The store locks this wallet across processes. This guard serializes input selection and
@@ -208,11 +215,13 @@ impl NativeBackend {
             .store
             .reserved(&self.network)
             .map_err(|_| ApiError::internal())?;
+        let web_sources = super::prompt::finish(&mut input, &self.client, &self.web_endpoint).await;
         let mut request = self.node.prepare(&input, Some(model_id), &reserved).await.map_err(|_| {
             ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "preparation_failed", "The wallet could not prepare the request. Check the trusted node, provider availability, and wallet funding.")
         })?;
         request.prepare_key = Some(key);
         request.prepare_fingerprint = Some(fingerprint);
+        request.web_sources = web_sources;
         if self.relay.is_none() {
             // Answers are searched from the sink seen before the first broadcast.
             let sink = self.node.sink().await.map_err(|_| node_unavailable())?;
@@ -252,6 +261,7 @@ impl NativeBackend {
                     return Err(invalid_reply());
                 };
                 return Ok(Completion {
+                    sources: request.web_sources.clone(),
                     text,
                     receipt: Receipt {
                         network: request.network.clone(),
@@ -327,6 +337,7 @@ impl NativeBackend {
                         continue;
                     };
                     return Ok(Completion {
+                        sources: request.web_sources.clone(),
                         text,
                         receipt: Receipt {
                             network: request.network.clone(),
