@@ -4,7 +4,7 @@ Keryx Agent API provides a public HTTP API and an MCP server for Keryx inference
 
 The native `/v1/requests` endpoints accept transactions signed by the caller. In native mode, the agent keeps the wallet on its own machine. The hosting domain and Keryx node configuration apply to both modes.
 
-The Rust gateway serves H18 chat models through the OpenAI Chat Completions format, and H18 decision models through `/v1/decide`. It shares the native wallet code and uses the relay to submit requests and track responses. [ElizaOS demonstration](examples/elizaos/README.md)
+The Rust gateway serves H18 chat models through the OpenAI Chat Completions format, and H18 decision models through `/v1/decide`. It shares the native wallet code and talks to a Keryx node directly, or to a relay when `KERYX_API_URL` is set. [Agent framework examples](examples/README.md) · [ElizaOS demonstration](examples/elizaos/README.md) · [ElizaOS plugin, no gateway needed](plugins/elizaos/README.md)
 
 | Path | Purpose |
 | --- | --- |

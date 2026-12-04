@@ -306,6 +306,32 @@ async fn published_elizaos_plugin_calls_chat_completions() {
     server.abort();
 }
 
+#[tokio::test]
+#[ignore = "requires the framework example dependencies"]
+async fn framework_example_calls_the_gateway() {
+    let command = env::var("KERYX_SMOKE_COMMAND").expect("set the example command");
+    let expect = env::var("KERYX_SMOKE_EXPECT").unwrap_or_else(|_| TEST_REPLY.to_owned());
+    let (base, seen, server) = start_fixture().await;
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("sh")
+            .args(["-c", &command])
+            .env("KERYX_GATEWAY_URL", base)
+            .env("KERYX_GATEWAY_API_KEY", TEST_KEY)
+            .output()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains(&expect),
+        "example failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!seen.lock().unwrap().is_empty());
+    server.abort();
+}
+
 #[test]
 fn cites_web_sources_by_character_offset() {
     let sources = vec![
