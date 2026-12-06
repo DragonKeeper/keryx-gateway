@@ -14,14 +14,16 @@ export KERYX_GATEWAY_API_KEY=<the gateway's KERYX_GATEWAY_API_KEY>
 | OpenAI Agents SDK | `pip install openai-agents` | `python openai-agents/agent.py "your question"` | openai-agents 0.26.2 |
 | LangGraph | `pip install langchain-openai langgraph` | `python langgraph/agent.py "your question"` | langgraph 1.2.25, langchain-openai 1.7.4 |
 | CrewAI | `pip install crewai` | `python crewai/crew.py "your task"` | crewai 1.6.1 |
-| Mastra | `npm install @mastra/core @ai-sdk/openai-compatible` | `node mastra/agent.mjs "your question"` | @mastra/core 0.24.9, @ai-sdk/openai-compatible 1.0.65 (Node 20) |
+| Mastra | `npm install @mastra/core @ai-sdk/openai-compatible` | `node mastra/agent.mjs "your question"` | @mastra/core 1.87.0, @ai-sdk/openai-compatible 2.0.96 (Node 24); @mastra/core 0.24.9, @ai-sdk/openai-compatible 1.0.65 (Node 20) |
+| OpenClaw | `npm install -g openclaw` | `openclaw agent exec --config openclaw/openclaw.json5 "your task"` | openclaw 2026.12.2 (Node 24) |
 | ElizaOS | see [elizaos/README.md](elizaos/README.md) | | @elizaos/plugin-openai |
 
 Notes per framework:
 
 - **OpenAI Agents SDK** uses the Responses API by default; the gateway serves Chat Completions, so the example wraps the client in `OpenAIChatCompletionsModel`. Tracing is disabled, as it would upload traces to OpenAI.
 - **CrewAI** needs `provider="openai"` with the bare model name. With `openai/keryx-t2`, CrewAI does not recognize the model and requires LiteLLM. Set `CREWAI_DISABLE_TELEMETRY=true` to keep CrewAI from sending telemetry.
-- **Mastra 1.x** needs Node 22.13 or later and `@ai-sdk/openai-compatible` 2.x. The same code applies, but this combination is not tested yet.
+- **Mastra 1.x** needs Node 22.13 or later and `@ai-sdk/openai-compatible` 2.x; Mastra 0.24 needs `@ai-sdk/openai-compatible` 1.x. The same code runs on both.
+- **OpenClaw** needs Node 24.16 or later. `openclaw/openclaw.json5` declares the gateway as an `openai-completions` provider and reads `KERYX_GATEWAY_URL` and `KERYX_GATEWAY_API_KEY`. Keep `maxTokens` within the gateway's limit of 4096: OpenClaw otherwise asks for 8192 or more and the gateway refuses the request. An OpenClaw turn sends about 37 KB of system prompt and tool definitions, which the miner processes before answering: expect a longer wait than a plain chat call. `--local-model-lean` trims it to about 33 KB. `agent exec` gives the model shell and file tools inside `--cwd`; add `--config-override '{"tools":{"deny":["exec"]}}'` to keep it from running commands.
 
 ## Decisions
 

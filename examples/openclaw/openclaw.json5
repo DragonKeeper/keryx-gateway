@@ -1,0 +1,16 @@
+{
+  agents: {
+    defaults: { model: { primary: "keryx/keryx-t2" } },
+  },
+  models: {
+    mode: "merge",
+    providers: {
+      keryx: {
+        baseUrl: "${KERYX_GATEWAY_URL}",
+        apiKey: "${KERYX_GATEWAY_API_KEY}",
+        api: "openai-completions",
+        models: [{ id: "keryx-t2", name: "Keryx tier 2", contextWindow: 32768, maxTokens: 1024 }],
+      },
+    },
+  },
+}
