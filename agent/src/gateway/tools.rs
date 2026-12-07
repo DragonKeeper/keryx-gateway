@@ -152,6 +152,15 @@ impl ToolPlan {
 
     /// Tool calls in the answer, with the text before them; `None` when the answer is plain text.
     pub(super) fn read(&self, text: &str) -> Option<(Option<String>, Vec<Call>)> {
+        self.read_strict(text).or_else(|| {
+            let repaired = text
+                .replace("\"name:", "\"name\":")
+                .replace("\"arguments:", "\"arguments\":");
+            (repaired != text).then(|| self.read_strict(&repaired))?
+        })
+    }
+
+    fn read_strict(&self, text: &str) -> Option<(Option<String>, Vec<Call>)> {
         let start = text.find("\"tool_calls\"")?;
         let open = text[..start].rfind('{')?;
         let mut stream = serde_json::Deserializer::from_str(&text[open..]).into_iter::<Value>();
@@ -240,6 +249,24 @@ mod tests {
             .read("```json\n{\"tool_calls\":[{\"name\":\"search\"},{\"name\":\"fetch\"}]}\n```")
             .unwrap();
         assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn repairs_unclosed_key_quotes() {
+        let all = plan(true);
+        let (before, calls) = all
+            .read("{\"tool_calls\":[{\"name\":\"fetch\",\"arguments:{}}]}")
+            .unwrap();
+        assert_eq!(before, None);
+        assert_eq!(calls, vec![("fetch".into(), "{}".into())]);
+        let (_, calls) = all
+            .read("{\"tool_calls\":[{\"name:\"search\",\"arguments:{\"q\":1}}]}")
+            .unwrap();
+        assert_eq!(calls, vec![("search".into(), "{\"q\":1}".into())]);
+        assert!(
+            all.read("{\"tool_calls\":[{\"name:\"delete\",\"arguments:{}}]}")
+                .is_none()
+        );
     }
 
     #[test]
