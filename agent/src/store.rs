@@ -172,7 +172,7 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn persist(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn persist(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("missing wallet directory")?;
     let mut file = NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;

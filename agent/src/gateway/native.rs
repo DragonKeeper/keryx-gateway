@@ -488,8 +488,14 @@ impl Backend for NativeBackend {
         if let Ok(done) = &result
             && let Ok(bytes) = serde_json::to_vec(done)
         {
-            let _ = fs::create_dir_all(saved.parent().expect("answer directory"))
-                .and_then(|()| fs::write(&saved, bytes));
+            let mut dir = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+            let _ = dir
+                .recursive(true)
+                .create(saved.parent().expect("answer directory"))
+                .map_err(anyhow::Error::from)
+                .and_then(|()| crate::store::persist(&saved, &bytes));
         }
         result.map_err(|error| error.for_transaction(&id))
     }
