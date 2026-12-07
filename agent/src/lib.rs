@@ -184,12 +184,12 @@ enum AnswerContent {
     Decision { decision: DecisionResult },
 }
 
-/// Decoded plaintext of an answer: a decision, or chat text without the token ids trailer.
+/// Decoded plaintext of an answer without the token ids trailer: a decision, or chat text.
 fn answer_content(decision: bool, body: &[u8]) -> Option<AnswerContent> {
-    if decision {
-        return DecisionResult::decode(body).map(|decision| AnswerContent::Decision { decision });
-    }
     let text = keryx_verifiable_inference::answer::decode(body).map_or(body, |(text, _)| text);
+    if decision {
+        return DecisionResult::decode(text).map(|decision| AnswerContent::Decision { decision });
+    }
     Some(AnswerContent::Chat {
         text: String::from_utf8_lossy(text).into_owned(),
     })
