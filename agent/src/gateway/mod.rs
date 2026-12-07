@@ -59,7 +59,7 @@ struct ChatModel {
     eligible_miners: u32,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Receipt {
     network: String,
     model_id: String,
@@ -69,6 +69,7 @@ struct Receipt {
     cost_sompi: u64,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Completion {
     text: String,
     decision: Option<DecisionResult>,
@@ -497,9 +498,16 @@ impl IntoResponse for ApiError {
             status if status.is_server_error() => "server_error",
             _ => "invalid_request_error",
         };
-        let mut response = (self.status, Json(json!({
+        let mut body = json!({
             "error": { "message": self.message, "type": kind, "param": self.param, "code": self.code },
-        }))).into_response();
+        });
+        if self.transaction_id.is_some() || self.idempotency_key.is_some() {
+            body["keryx"] = json!({
+                "request_transaction_id": self.transaction_id,
+                "idempotency_key": self.idempotency_key,
+            });
+        }
+        let mut response = (self.status, Json(body)).into_response();
         if self.transaction_id.is_some() {
             response
                 .headers_mut()

@@ -246,7 +246,7 @@ async fn prepares_and_decrypts_a_native_h18_request_and_reuses_it_after_restart(
     assert_eq!(fixtures.utxo_reads.load(Ordering::SeqCst), 1);
     assert_eq!(
         *fixtures.submitted.lock().unwrap(),
-        vec![paid.receipt.request_transaction_id.clone(); 2]
+        vec![paid.receipt.request_transaction_id.clone(); 1]
     );
     relay.abort();
     node.abort();

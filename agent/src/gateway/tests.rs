@@ -238,6 +238,9 @@ async fn pending_response_includes_the_transaction_and_retry_key() {
     );
     assert_eq!(response.headers()["idempotency-key"], "pending-request");
     assert_eq!(response.headers()["x-should-retry"], "false");
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(body["keryx"]["request_transaction_id"], REQUEST_TX);
+    assert_eq!(body["keryx"]["idempotency_key"], "pending-request");
     server.abort();
 }
 

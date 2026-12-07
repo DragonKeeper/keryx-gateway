@@ -113,7 +113,7 @@ impl DecisionInput {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct DecisionResult {
     pub(crate) selected_index: usize,
     pub(crate) positions: Vec<u32>,

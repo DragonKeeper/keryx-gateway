@@ -125,6 +125,13 @@ impl NativeBackend {
             .join(request.transaction_id.to_string())
     }
 
+    /// Where the first answer to `request` is kept, so that a retry returns it unchanged.
+    fn answer_path(&self, request: &LocalRequest) -> PathBuf {
+        self.data_dir
+            .join("gateway-answers")
+            .join(format!("{}.json", request.transaction_id))
+    }
+
     fn spent_today(&self) -> u64 {
         fs::read(self.spending_path())
             .ok()
@@ -458,6 +465,13 @@ impl Backend for NativeBackend {
     ) -> Result<Completion, ApiError> {
         let (request, fresh) = self.signed_request(input, idempotency_key).await?;
         let id = request.transaction_id.to_string();
+        let saved = self.answer_path(&request);
+        if let Some(done) = fs::read(&saved)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Completion>(&bytes).ok())
+        {
+            return Ok(done);
+        }
         let answer = async {
             match &self.relay {
                 Some(relay) => self.wait_for_answer(relay, &request).await,
@@ -471,6 +485,12 @@ impl Backend for NativeBackend {
                 "Keryx has not returned a confirmed answer. Retry with the same Idempotency-Key.",
             ))
         });
+        if let Ok(done) = &result
+            && let Ok(bytes) = serde_json::to_vec(done)
+        {
+            let _ = fs::create_dir_all(saved.parent().expect("answer directory"))
+                .and_then(|()| fs::write(&saved, bytes));
+        }
         result.map_err(|error| error.for_transaction(&id))
     }
 }

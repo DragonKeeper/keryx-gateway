@@ -92,6 +92,7 @@ fn answer(chain: &Chain, transaction: RpcTransaction) -> String {
         assert_eq!(opened.prompt, PROMPT.as_bytes());
         ANSWER.as_bytes().to_vec()
     };
+    let body = keryx_verifiable_inference::answer::encode(&body, &[11, 12, 13]);
     let sealed = seal_response(&opened.response_key, &id.as_bytes(), &body);
     let responder = AiResponder {
         escrow_pubkey: escrow_pubkey_of(&MINER_KEY).unwrap(),
@@ -288,7 +289,20 @@ async fn direct_mode_reads_sealed_answers_from_blocks_and_resumes_after_restart(
         resumed.receipt.request_transaction_id,
         paid.receipt.request_transaction_id
     );
+    assert_eq!(
+        resumed.receipt.response_transaction_id,
+        paid.receipt.response_transaction_id
+    );
+    assert_eq!(resumed.receipt.accepting_block, paid.receipt.accepting_block);
     assert_eq!(resumed.text, ANSWER);
+    assert_eq!(chain.submitted.lock().unwrap().len(), 2);
+
+    std::fs::remove_dir_all(directory.path().join("gateway-answers")).unwrap();
+    let rescanned = second
+        .complete(chat(cost, PROMPT), "chat-key")
+        .await
+        .unwrap();
+    assert_eq!(rescanned.text, ANSWER);
     let conflict = second
         .complete(chat(cost, "Changed prompt"), "chat-key")
         .await
