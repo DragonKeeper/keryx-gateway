@@ -1,15 +1,14 @@
 # Keryx Gateway v0.1 and ElizaOS
 
-The demo makes one text call through ElizaOS's published OpenAI plugin. The Rust gateway accepts the OpenAI Chat Completions format, prepares and signs the sealed request with the shared H18 wallet, submits it to the trusted node, and reads blocks until the encrypted answer opens. Set `KERYX_API_URL` to submit and track through a Keryx relay instead.
+The demo makes one text call through ElizaOS's published OpenAI plugin. The Rust gateway accepts the OpenAI Chat Completions format, prepares and signs the sealed request with the shared H18 wallet, submits it through the public explorer API, and polls it until the encrypted answer opens. Set `KERYX_AGENT_RPC_URL` to submit and read blocks through a trusted node instead, or `KERYX_API_URL` to go through a Keryx relay.
 
 ## Run the gateway
 
-Use the testnet-10 network with a synced Keryx node running `v1.6.9-PoM` and `--utxoindex`, and an H18 chat provider on the same network. The [Keryx relay](../../README.md#start-the-api-server) is optional. Run these PowerShell commands from the repository root.
+Use the testnet-10 network with an H18 chat provider on it. No node is needed: the gateway uses `https://testnet.keryx-labs.com` (or `https://keryx-labs.com` on mainnet). The explorer API gives no response transaction ID, so `keryx.response_transaction_id` is `null` in this mode. Run these PowerShell commands from the repository root.
 
 ```powershell
 $env:KERYX_NETWORK = 'testnet-10'
 $env:KERYX_AGENT_DATA_DIR = Join-Path (Get-Location) 'keryx-wallet-gateway-testnet-10'
-$env:KERYX_API_URL = 'http://127.0.0.1:8787'
 cargo run --locked --manifest-path agent/Cargo.toml --bin keryx-agent -- init
 ```
 
