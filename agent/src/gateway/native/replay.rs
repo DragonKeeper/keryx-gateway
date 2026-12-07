@@ -200,6 +200,7 @@ async fn prepares_and_decrypts_a_native_h18_request_and_reuses_it_after_restart(
     let first = NativeBackend::connect(
         config(),
         Some(relay_url.clone()),
+        None,
         Duration::from_secs(8),
         None,
         String::new(),
@@ -223,6 +224,7 @@ async fn prepares_and_decrypts_a_native_h18_request_and_reuses_it_after_restart(
     let second = NativeBackend::connect(
         config(),
         Some(relay_url),
+        None,
         Duration::from_secs(8),
         None,
         String::new(),

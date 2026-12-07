@@ -246,7 +246,7 @@ async fn direct_mode_reads_sealed_answers_from_blocks_and_resumes_after_restart(
         encoding: WrpcEncoding::SerdeJson,
     };
     let connect = || async {
-        NativeBackend::connect(config(), None, Duration::from_secs(8), None, String::new())
+        NativeBackend::connect(config(), None, None, Duration::from_secs(8), None, String::new())
             .await
             .unwrap()
     };
@@ -315,4 +315,198 @@ async fn direct_mode_reads_sealed_answers_from_blocks_and_resumes_after_restart(
     assert_ne!(submitted[0], submitted[1]);
     assert_eq!(chain.blocks.lock().unwrap().len(), 3);
     node.abort();
+}
+
+fn broadcast_transaction(body: &Value) -> RpcTransaction {
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let number = |value: &Value| value.as_u64().unwrap();
+    RpcTransaction {
+        version: number(&body["version"]) as u16,
+        inputs: body["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|input| keryx_rpc_core::RpcTransactionInput {
+                previous_outpoint: RpcTransactionOutpoint {
+                    transaction_id: text(&input["transaction_id"]).parse().unwrap(),
+                    index: number(&input["index"]) as u32,
+                },
+                signature_script: hex::decode(text(&input["signature_script"])).unwrap(),
+                sequence: text(&input["sequence"]).parse().unwrap(),
+                sig_op_count: number(&input["sig_op_count"]) as u8,
+                verbose_data: None,
+            })
+            .collect(),
+        outputs: body["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|output| keryx_rpc_core::RpcTransactionOutput {
+                value: number(&output["amount"]),
+                script_public_key: keryx_consensus_core::tx::ScriptPublicKey::new(
+                    number(&output["script_version"]) as u16,
+                    hex::decode(text(&output["script_public_key"])).unwrap().into(),
+                ),
+                verbose_data: None,
+            })
+            .collect(),
+        lock_time: number(&body["lock_time"]),
+        subnetwork_id: text(&body["subnetwork_id"]).parse().unwrap(),
+        gas: number(&body["gas"]),
+        payload: hex::decode(text(&body["payload"])).unwrap(),
+        mass: 0,
+        verbose_data: None,
+    }
+}
+
+async fn mock_explorer(listener: TcpListener, chain: Arc<Chain>) {
+    use axum::{
+        Json, Router,
+        extract::{Path, State},
+        routing::{get, post},
+    };
+    let providers: Vec<_> = [1, 2]
+        .map(|tier| {
+            json!({
+                "tier": tier, "model_id": hex::encode(Lineup::H18.tiers()[tier].model_id),
+                "identity": "4".repeat(64), "escrow_pubkey": hex::encode(escrow_pubkey_of(&MINER_KEY).unwrap()),
+            })
+        })
+        .into();
+    let providers = json!({
+        "virtual_daa_score": H18_DAA, "window_daa": 18_000,
+        "cohort": providers, "window": providers,
+    });
+    let app = Router::new()
+        .route(
+            "/api/v1/info",
+            get(|| async { Json(json!({"network": NETWORK, "last_daa_score": H18_DAA})) }),
+        )
+        .route(
+            "/api/v1/ai/providers",
+            get(move || async move { Json(providers) }),
+        )
+        .route(
+            "/api/v1/addresses/{address}/utxos",
+            get(|State(chain): State<Arc<Chain>>, Path(address): Path<String>| async move {
+                Json(
+                    chain
+                        .utxos
+                        .iter()
+                        .map(|entry| {
+                            json!({
+                                "address": address,
+                                "transaction_id": entry.outpoint.transaction_id.to_string(),
+                                "index": entry.outpoint.index,
+                                "amount_sompi": entry.utxo_entry.amount,
+                                "script_version": entry.utxo_entry.script_public_key.version(),
+                                "script_public_key": hex::encode(entry.utxo_entry.script_public_key.script()),
+                                "block_daa_score": entry.utxo_entry.block_daa_score,
+                                "is_coinbase": entry.utxo_entry.is_coinbase,
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }),
+        )
+        .route(
+            "/api/v1/broadcast",
+            post(|State(chain): State<Arc<Chain>>, Json(body): Json<Value>| async move {
+                Json(json!({"transaction_id": answer(&chain, broadcast_transaction(&body))}))
+            }),
+        )
+        .route(
+            "/api/v1/inference/{tx}",
+            get(|State(chain): State<Arc<Chain>>, Path(tx): Path<String>| async move {
+                let blocks = chain.blocks.lock().unwrap();
+                let sealed: Vec<_> = blocks
+                    .iter()
+                    .flat_map(|(hash, block)| block.transactions.iter().map(move |t| (hash, t)))
+                    .filter_map(|(hash, t)| {
+                        let payload = AiResponsePayload::deserialize(&t.payload)?;
+                        if hex::encode(payload.request_hash) != tx {
+                            return None;
+                        }
+                        Some(json!({
+                            "responder_pubkey": hex::encode(payload.responder?.escrow_pubkey),
+                            "body": hex::encode(payload.private_body.as_ref()?),
+                            "block_hash": hash.to_string(),
+                        }))
+                    })
+                    .collect();
+                Json(json!({"tx_id": tx, "sealed_responses": sealed}))
+            }),
+        )
+        .with_state(chain);
+    axum::serve(listener, app).await.unwrap();
+}
+
+#[tokio::test]
+async fn explorer_mode_prepares_submits_and_opens_answers_without_a_node() {
+    let directory = tempfile::tempdir().unwrap();
+    let network = NetworkId::with_suffix(NetworkType::Testnet, 10);
+    let wallet = {
+        let store = Store::open(directory.path()).unwrap();
+        store.wallet(network, true).unwrap()
+    };
+    let utxos = (1..=2)
+        .map(|n| RpcUtxosByAddressesEntry {
+            address: Some(wallet.address.clone()),
+            outpoint: RpcTransactionOutpoint {
+                transaction_id: RpcHash::from_bytes([0x20 + n; 32]),
+                index: 0,
+            },
+            utxo_entry: RpcUtxoEntry::new(
+                1_000_000_000,
+                pay_to_address_script(&wallet.address),
+                1,
+                false,
+            ),
+        })
+        .collect();
+    let chain = Arc::new(Chain {
+        utxos,
+        blocks: Mutex::default(),
+        submitted: Mutex::default(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let explorer = tokio::spawn(mock_explorer(listener, chain.clone()));
+    let config = Config {
+        network,
+        data_dir: directory.path().to_owned(),
+        rpc_url: "ws://127.0.0.1:9".into(),
+        encoding: WrpcEncoding::SerdeJson,
+    };
+    let backend = NativeBackend::connect(
+        config,
+        None,
+        Some(base),
+        Duration::from_secs(20),
+        None,
+        String::new(),
+    )
+    .await
+    .unwrap();
+
+    let models = backend.models().await.unwrap();
+    assert_eq!(models[2].kind, "chat");
+    assert_eq!(models[2].eligible_miners, 1);
+    let paid = backend
+        .complete(chat(models[2].cost_sompi, PROMPT), "explorer-chat")
+        .await
+        .unwrap();
+    assert_eq!(paid.text, ANSWER);
+    assert_eq!(paid.receipt.response_transaction_id, None);
+    assert_eq!(paid.receipt.accepting_block, "01".repeat(32));
+    let decided = backend
+        .complete(decision(models[1].cost_sompi), "explorer-decision")
+        .await
+        .unwrap();
+    assert_eq!(decided.decision.unwrap().selected_index, 1);
+    let submitted = chain.submitted.lock().unwrap().clone();
+    assert_eq!(submitted.len(), 2);
+    assert_ne!(submitted[0], submitted[1]);
+    assert!(!directory.path().join("gateway-cursors").exists());
+    explorer.abort();
 }

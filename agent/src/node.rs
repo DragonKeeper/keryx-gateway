@@ -22,16 +22,19 @@ use keryx_inference::{
     max_private_prompt_len, seal_request,
 };
 use keryx_rpc_core::{
-    GetBlocksResponse, GetServerInfoResponse, GetServiceProvidersResponse, RpcHash, RpcResult,
-    RpcTransaction, RpcUtxosByAddressesEntry,
+    GetBlocksResponse, GetServiceProvidersResponse, RpcHash, RpcResult, RpcServiceProvider,
+    RpcTransaction, RpcTransactionOutpoint, RpcUtxoEntry, RpcUtxosByAddressesEntry,
 };
 use keryx_txscript::pay_to_address_script;
 use keryx_wrpc_client::prelude::{
     ConnectOptions, ConnectStrategy, KaspaRpcClient, NetworkId, RpcApi,
 };
+use reqwest::Client;
+use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeSet, HashSet},
     future::Future,
+    str::FromStr,
     time::Duration,
 };
 use tokio::time::timeout;
@@ -44,11 +47,71 @@ const REORG_BUFFER_DAA: u64 = 10;
 const SEAL_WINDOW_DAA: u64 = 18_000;
 const MAX_INPUTS: usize = 32;
 const MIN_CHANGE: u64 = SOMPI_PER_KASPA;
+const EXPLORER_UTXO_LIMIT: usize = 400;
+
+enum Link {
+    Rpc(KaspaRpcClient),
+    Explorer { client: Client, base: String },
+}
 
 pub(crate) struct Node {
-    rpc: KaspaRpcClient,
+    link: Link,
     network: NetworkId,
     wallet: Wallet,
+}
+
+/// A sealed answer as the explorer API lists it.
+pub(crate) struct SealedAnswer {
+    pub(crate) escrow_pubkey: [u8; 32],
+    pub(crate) body: Vec<u8>,
+    pub(crate) block_hash: String,
+}
+
+#[derive(Deserialize)]
+struct ExplorerInfo {
+    network: String,
+    last_daa_score: u64,
+}
+
+#[derive(Deserialize)]
+struct ExplorerProvider {
+    tier: u32,
+    model_id: String,
+    identity: String,
+    escrow_pubkey: String,
+}
+
+#[derive(Deserialize)]
+struct ExplorerProviders {
+    virtual_daa_score: u64,
+    window_daa: u64,
+    cohort: Vec<ExplorerProvider>,
+    window: Vec<ExplorerProvider>,
+}
+
+#[derive(Deserialize)]
+struct ExplorerUtxo {
+    address: String,
+    transaction_id: String,
+    index: u32,
+    amount_sompi: u64,
+    script_version: u16,
+    script_public_key: String,
+    block_daa_score: u64,
+    is_coinbase: bool,
+}
+
+#[derive(Deserialize)]
+struct ExplorerSealed {
+    responder_pubkey: String,
+    body: String,
+    block_hash: String,
+}
+
+#[derive(Deserialize)]
+struct ExplorerInference {
+    #[serde(default)]
+    sealed_responses: Vec<ExplorerSealed>,
 }
 
 impl Node {
@@ -70,10 +133,158 @@ impl Node {
         .await
         .context("could not connect to the trusted Keryx RPC before the timeout")??;
         Ok(Self {
-            rpc,
+            link: Link::Rpc(rpc),
             network: config.network,
             wallet,
         })
+    }
+
+    /// A node view served by the public explorer API at `base`.
+    pub(crate) fn explorer(network: NetworkId, wallet: Wallet, base: String) -> Result<Self> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            link: Link::Explorer { client, base },
+            network,
+            wallet,
+        })
+    }
+
+    pub(crate) fn is_explorer(&self) -> bool {
+        matches!(self.link, Link::Explorer { .. })
+    }
+
+    fn rpc(&self) -> Result<&KaspaRpcClient> {
+        match &self.link {
+            Link::Rpc(rpc) => Ok(rpc),
+            Link::Explorer { .. } => bail!("this call needs a Keryx node"),
+        }
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let Link::Explorer { client, base } = &self.link else {
+            bail!("this call needs the explorer API");
+        };
+        let response = client.get(format!("{base}{path}")).send().await?;
+        ensure!(
+            response.status().is_success(),
+            "explorer API answered HTTP {}",
+            response.status()
+        );
+        Ok(serde_json::from_slice(&crate::relay_body(response).await?)?)
+    }
+
+    /// Virtual DAA score, after checking the network, the sync state and the UTXO index.
+    async fn status(&self, need_utxo_index: bool) -> Result<u64> {
+        match &self.link {
+            Link::Rpc(rpc) => {
+                let info = call(rpc.get_server_info()).await?;
+                ensure!(
+                    info.network_id == self.network && info.is_synced,
+                    "the trusted node must be synchronized on this network"
+                );
+                ensure!(
+                    !need_utxo_index || info.has_utxo_index,
+                    "the trusted node needs --utxoindex"
+                );
+                Ok(info.virtual_daa_score)
+            }
+            Link::Explorer { .. } => {
+                let info: ExplorerInfo = self.get("/api/v1/info").await?;
+                let name = self.network.to_string();
+                ensure!(
+                    info.network == name || info.network == format!("keryx-{name}"),
+                    "the explorer API serves another Keryx network"
+                );
+                Ok(info.last_daa_score)
+            }
+        }
+    }
+
+    /// Eligible providers now (`None`) or over the last `window` DAA.
+    async fn providers(&self, window: Option<u64>) -> Result<GetServiceProvidersResponse> {
+        if let Link::Rpc(rpc) = &self.link {
+            return call(rpc.get_service_providers(window)).await;
+        }
+        let all: ExplorerProviders = self.get("/api/v1/ai/providers").await?;
+        let list = match window {
+            None => all.cohort,
+            Some(window) => {
+                ensure!(
+                    all.window_daa == window,
+                    "the explorer API uses another provider window"
+                );
+                all.window
+            }
+        };
+        let providers = list
+            .into_iter()
+            .map(|provider| {
+                Ok(RpcServiceProvider {
+                    tier: provider.tier,
+                    model_id: RpcHash::from_str(&provider.model_id)?,
+                    identity: RpcHash::from_str(&provider.identity)?,
+                    escrow_pubkey: RpcHash::from_str(&provider.escrow_pubkey)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(GetServiceProvidersResponse {
+            virtual_daa_score: all.virtual_daa_score,
+            providers,
+        })
+    }
+
+    async fn utxos(&self) -> Result<Vec<RpcUtxosByAddressesEntry>> {
+        if let Link::Rpc(rpc) = &self.link {
+            return call(rpc.get_utxos_by_addresses(vec![self.wallet.address.clone()])).await;
+        }
+        let address = self.wallet.address.to_string();
+        let list: Vec<ExplorerUtxo> = self
+            .get(&format!(
+                "/api/v1/addresses/{address}/utxos?limit={EXPLORER_UTXO_LIMIT}"
+            ))
+            .await?;
+        list.into_iter()
+            .filter(|utxo| utxo.address == address)
+            .map(|utxo| {
+                Ok(RpcUtxosByAddressesEntry {
+                    address: Some(self.wallet.address.clone()),
+                    outpoint: RpcTransactionOutpoint {
+                        transaction_id: RpcHash::from_str(&utxo.transaction_id)?,
+                        index: utxo.index,
+                    },
+                    utxo_entry: RpcUtxoEntry::new(
+                        utxo.amount_sompi,
+                        ScriptPublicKey::new(
+                            utxo.script_version,
+                            hex::decode(&utxo.script_public_key)?.into(),
+                        ),
+                        utxo.block_daa_score,
+                        utxo.is_coinbase,
+                    ),
+                })
+            })
+            .collect()
+    }
+
+    /// Sealed answers the explorer API has indexed for `request`.
+    pub(crate) async fn sealed_answers(&self, request: &RpcHash) -> Result<Vec<SealedAnswer>> {
+        let found: ExplorerInference = self.get(&format!("/api/v1/inference/{request}")).await?;
+        found
+            .sealed_responses
+            .into_iter()
+            .map(|sealed| {
+                let mut escrow_pubkey = [0; 32];
+                hex::decode_to_slice(&sealed.responder_pubkey, &mut escrow_pubkey)?;
+                Ok(SealedAnswer {
+                    escrow_pubkey,
+                    body: hex::decode(&sealed.body)?,
+                    block_hash: sealed.block_hash,
+                })
+            })
+            .collect()
     }
 
     pub(crate) async fn prepare(
@@ -82,21 +293,13 @@ impl Node {
         expected_model: Option<[u8; 32]>,
         reserved: &Outpoints,
     ) -> Result<LocalRequest> {
-        let info = call(self.rpc.get_server_info()).await?;
-        ensure!(
-            info.network_id == self.network,
-            "the trusted node belongs to another Keryx network"
-        );
+        let daa = self.status(true).await?;
         let params = Params::from(self.network);
         ensure!(
-            info.is_synced
-                && params
-                    .verifiable_inference_activation
-                    .is_active(info.virtual_daa_score),
+            params.verifiable_inference_activation.is_active(daa),
             "the trusted node must be synchronized past H15"
         );
-        ensure!(info.has_utxo_index, "the trusted node needs --utxoindex");
-        let providers = call(self.rpc.get_service_providers(None)).await?;
+        let providers = self.providers(None).await?;
         let (lineup, model, reward) =
             request_model(&params, providers.virtual_daa_score, input.tier)?;
         ensure!(
@@ -116,9 +319,9 @@ impl Node {
             "no eligible miner currently serves this model"
         );
         let selected = self
-            .select_inputs(&info, reserved, reward + fee + MIN_CHANGE)
+            .select_inputs(daa, reserved, reward + fee + MIN_CHANGE)
             .await?;
-        let recent = call(self.rpc.get_service_providers(Some(SEAL_WINDOW_DAA))).await?;
+        let recent = self.providers(Some(SEAL_WINDOW_DAA)).await?;
         ensure!(
             Lineup::at(params.h18_activation, recent.virtual_daa_score) == lineup,
             "the model lineup changed during preparation"
@@ -168,12 +371,8 @@ impl Node {
 
     /// Virtual DAA score and, per tier of the active lineup, the model, reward floor and eligible miners.
     pub(crate) async fn catalog(&self) -> Result<(u64, Vec<(u8, [u8; 32], u64, u32)>)> {
-        let info = call(self.rpc.get_server_info()).await?;
-        ensure!(
-            info.network_id == self.network && info.is_synced,
-            "the trusted node must be synchronized on this network"
-        );
-        let providers = call(self.rpc.get_service_providers(None)).await?;
+        self.status(false).await?;
+        let providers = self.providers(None).await?;
         let params = Params::from(self.network);
         let daa = providers.virtual_daa_score;
         let count = Lineup::at(params.h18_activation, daa).tiers().len();
@@ -188,31 +387,59 @@ impl Node {
 
     /// Current sink of the node.
     pub(crate) async fn sink(&self) -> Result<RpcHash> {
-        Ok(call(self.rpc.get_sink()).await?.sink)
+        Ok(call(self.rpc()?.get_sink()).await?.sink)
     }
 
     /// Broadcasts a signed transaction.
     pub(crate) async fn submit(&self, transaction: &RpcTransaction) -> Result<()> {
-        call(self.rpc.submit_transaction(transaction.clone(), false)).await?;
+        let Link::Explorer { client, base } = &self.link else {
+            call(self.rpc()?.submit_transaction(transaction.clone(), false)).await?;
+            return Ok(());
+        };
+        let body = serde_json::json!({
+            "version": transaction.version,
+            "inputs": transaction.inputs.iter().map(|input| serde_json::json!({
+                "transaction_id": input.previous_outpoint.transaction_id.to_string(),
+                "index": input.previous_outpoint.index,
+                "signature_script": hex::encode(&input.signature_script),
+                "sequence": input.sequence.to_string(),
+                "sig_op_count": input.sig_op_count,
+            })).collect::<Vec<_>>(),
+            "outputs": transaction.outputs.iter().map(|output| serde_json::json!({
+                "amount": output.value,
+                "script_version": output.script_public_key.version(),
+                "script_public_key": hex::encode(output.script_public_key.script()),
+            })).collect::<Vec<_>>(),
+            "lock_time": transaction.lock_time,
+            "subnetwork_id": transaction.subnetwork_id.to_string(),
+            "gas": transaction.gas,
+            "payload": hex::encode(&transaction.payload),
+        });
+        let response = client
+            .post(format!("{base}/api/v1/broadcast"))
+            .json(&body)
+            .send()
+            .await?;
+        ensure!(
+            response.status().is_success(),
+            "explorer API refused the transaction: HTTP {}",
+            response.status()
+        );
         Ok(())
     }
 
     /// Blocks with their transactions from `low` onward, in DAG order.
     pub(crate) async fn blocks_from(&self, low: RpcHash) -> Result<GetBlocksResponse> {
-        call(self.rpc.get_blocks(Some(low), true, true)).await
+        call(self.rpc()?.get_blocks(Some(low), true, true)).await
     }
 
     async fn select_inputs(
         &self,
-        info: &GetServerInfoResponse,
+        virtual_daa_score: u64,
         reserved: &Outpoints,
         required: u64,
     ) -> Result<Vec<RpcUtxosByAddressesEntry>> {
-        let mut available = call(
-            self.rpc
-                .get_utxos_by_addresses(vec![self.wallet.address.clone()]),
-        )
-        .await?;
+        let mut available = self.utxos().await?;
         let params = Params::from(self.network);
         let script = pay_to_address_script(&self.wallet.address);
         available.retain(|entry| {
@@ -222,7 +449,7 @@ impl Node {
             } else {
                 REORG_BUFFER_DAA
             };
-            utxo.block_daa_score.saturating_add(maturity) <= info.virtual_daa_score
+            utxo.block_daa_score.saturating_add(maturity) <= virtual_daa_score
                 && utxo.script_public_key == script
                 && !reserved.contains(&(entry.outpoint.transaction_id, entry.outpoint.index))
         });

@@ -222,11 +222,28 @@ fn decrypt(request: &LocalRequest, status: &RelayStatus) -> Result<Option<Answer
 
 fn relay_base() -> Result<String> {
     let raw = env::var("KERYX_API_URL").unwrap_or_else(|_| "http://127.0.0.1:8787".to_owned());
-    let url = Url::parse(&raw).context("invalid KERYX_API_URL")?;
+    checked_base(&raw, "KERYX_API_URL")
+}
+
+/// Base URL of the explorer API: `KERYX_EXPLORER_URL`, or the public explorer of `network`.
+pub(crate) fn explorer_base(network: NetworkId) -> Result<String> {
+    let raw = env::var("KERYX_EXPLORER_URL").unwrap_or_else(|_| {
+        if network.is_mainnet() {
+            "https://keryx-labs.com"
+        } else {
+            "https://testnet.keryx-labs.com"
+        }
+        .to_owned()
+    });
+    checked_base(&raw, "KERYX_EXPLORER_URL")
+}
+
+fn checked_base(raw: &str, name: &str) -> Result<String> {
+    let url = Url::parse(raw).with_context(|| format!("invalid {name}"))?;
     let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     ensure!(
         url.scheme() == "https" || (local && url.scheme() == "http"),
-        "use an HTTPS relay URL or a local HTTP relay"
+        "{name} must be an HTTPS URL or a local HTTP URL"
     );
     ensure!(
         url.host_str().is_some()
@@ -234,7 +251,7 @@ fn relay_base() -> Result<String> {
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        "the relay URL must contain a host and a base path"
+        "{name} must contain a host and a base path"
     );
     Ok(raw.trim_end_matches('/').to_owned())
 }

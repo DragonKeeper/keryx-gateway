@@ -65,7 +65,7 @@ impl Backend for Fixture {
                 network: "testnet-10".into(),
                 model_id: "a".repeat(64),
                 request_transaction_id: REQUEST_TX.into(),
-                response_transaction_id: "2".repeat(64),
+                response_transaction_id: Some("2".repeat(64)),
                 accepting_block: "3".repeat(64),
                 cost_sompi: 180_000_000,
             },

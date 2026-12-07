@@ -57,7 +57,7 @@ pub(super) struct NativeBackend {
     params: Params,
     node: Node,
     store: Store,
-    /// `None` talks to the node directly; `Some` submits and tracks through a Keryx relay.
+    /// `None` talks to the node or the explorer API; `Some` submits and tracks through a Keryx relay.
     relay: Option<String>,
     client: Client,
     prepare_lock: Mutex<()>,
@@ -92,6 +92,7 @@ impl NativeBackend {
     pub(super) async fn connect(
         config: Config,
         relay: Option<String>,
+        explorer: Option<String>,
         wait: Duration,
         daily_limit: Option<u64>,
         web_endpoint: String,
@@ -99,7 +100,10 @@ impl NativeBackend {
         let client = relay_client()?;
         let store = Store::open(&config.data_dir)?;
         let wallet = store.wallet(config.network, false)?;
-        let node = Node::connect(&config, wallet).await?;
+        let node = match explorer {
+            Some(base) => Node::explorer(config.network, wallet, base)?,
+            None => Node::connect(&config, wallet).await?,
+        };
         Ok(Self {
             network: config.network.to_string(),
             params: Params::from(config.network),
@@ -243,7 +247,7 @@ impl NativeBackend {
         request.prepare_key = Some(key);
         request.prepare_fingerprint = Some(fingerprint);
         request.web_sources = web_sources;
-        if self.relay.is_none() {
+        if self.relay.is_none() && !self.node.is_explorer() {
             // Answers are searched from the sink seen before the first broadcast.
             let sink = self.node.sink().await.map_err(|_| node_unavailable())?;
             let path = self.cursor_path(&request);
@@ -281,7 +285,7 @@ impl NativeBackend {
                 return completion(
                     request,
                     answer.content,
-                    answer.transaction_id,
+                    Some(answer.transaction_id),
                     answer.accepting_block,
                 );
             }
@@ -352,8 +356,7 @@ impl NativeBackend {
                         content,
                         tx.verbose_data
                             .as_ref()
-                            .map(|data| data.transaction_id.to_string())
-                            .unwrap_or_default(),
+                            .map(|data| data.transaction_id.to_string()),
                         hash.to_string(),
                     );
                 }
@@ -362,6 +365,43 @@ impl NativeBackend {
                 Some(last) if *last != low => low = *last,
                 _ => sleep(BLOCK_POLL).await,
             }
+        }
+    }
+
+    /// Broadcasts the request through the explorer API and polls it until a sealed answer opens.
+    async fn wait_on_explorer(
+        &self,
+        request: &LocalRequest,
+        fresh: bool,
+    ) -> Result<Completion, ApiError> {
+        if self.node.submit(&request.transaction).await.is_err() && fresh {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "keryx_submission_rejected",
+                "The Keryx explorer API rejected the signed transaction.",
+            ));
+        }
+        let secret =
+            PrivateRequestSecret::from_hex(&request.secret).map_err(|_| ApiError::internal())?;
+        let request_id = request.transaction_id.as_bytes();
+        let decision = is_decision_model(&request.model_id().map_err(|_| ApiError::internal())?);
+        loop {
+            for sealed in self
+                .node
+                .sealed_answers(&request.transaction_id)
+                .await
+                .unwrap_or_default()
+            {
+                let Ok(plain) =
+                    open_response(&secret, &request_id, &sealed.escrow_pubkey, &sealed.body)
+                else {
+                    continue;
+                };
+                if let Some(content) = answer_content(decision, &plain) {
+                    return completion(request, content, None, sealed.block_hash);
+                }
+            }
+            sleep(SCAN_INTERVAL).await;
         }
     }
 
@@ -475,6 +515,7 @@ impl Backend for NativeBackend {
         let answer = async {
             match &self.relay {
                 Some(relay) => self.wait_for_answer(relay, &request).await,
+                None if self.node.is_explorer() => self.wait_on_explorer(&request, fresh).await,
                 None => self.wait_on_node(&request, fresh).await,
             }
         };
@@ -504,7 +545,7 @@ impl Backend for NativeBackend {
 fn completion(
     request: &LocalRequest,
     content: AnswerContent,
-    response_transaction_id: String,
+    response_transaction_id: Option<String>,
     accepting_block: String,
 ) -> Result<Completion, ApiError> {
     let (text, decision) = match content {

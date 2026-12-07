@@ -64,7 +64,7 @@ struct Receipt {
     network: String,
     model_id: String,
     request_transaction_id: String,
-    response_transaction_id: String,
+    response_transaction_id: Option<String>,
     accepting_block: String,
     cost_sompi: u64,
 }
@@ -526,7 +526,7 @@ pub async fn run_gateway() -> anyhow::Result<()> {
     match env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
             println!(
-                "keryx-gateway serves text chat on /v1/chat/completions and typed decisions on /v1/decide.\nSet KERYX_GATEWAY_API_KEY, KERYX_GATEWAY_MAX_COST_SOMPI and KERYX_AGENT_DATA_DIR. KERYX_GATEWAY_DAILY_LIMIT_SOMPI caps the daily spending. Set KERYX_API_URL to submit through a Keryx relay instead of the node. KERYX_GATEWAY_WEB=off|auto|on attaches web search results (off by default; a request with web_search_options always searches) through KERYX_GATEWAY_WEB_ENDPOINT. See the ElizaOS example for configuration."
+                "keryx-gateway serves text chat on /v1/chat/completions and typed decisions on /v1/decide.\nSet KERYX_GATEWAY_API_KEY, KERYX_GATEWAY_MAX_COST_SOMPI and KERYX_AGENT_DATA_DIR. KERYX_GATEWAY_DAILY_LIMIT_SOMPI caps the daily spending. It reaches Keryx through the public explorer API (KERYX_EXPLORER_URL overrides it); set KERYX_AGENT_RPC_URL to use a trusted node instead, and KERYX_API_URL to submit through a Keryx relay. KERYX_GATEWAY_WEB=off|auto|on attaches web search results (off by default; a request with web_search_options always searches) through KERYX_GATEWAY_WEB_ENDPOINT. See the ElizaOS example for configuration."
             );
             return Ok(());
         }
@@ -574,6 +574,11 @@ pub async fn run_gateway() -> anyhow::Result<()> {
         Some(_) => Some(crate::relay_base()?),
         None => None,
     };
+    let config = Config::load()?;
+    let explorer = match relay.is_none() && env::var_os("KERYX_AGENT_RPC_URL").is_none() {
+        true => Some(crate::explorer_base(config.network)?),
+        false => None,
+    };
     let web_mode = match env::var("KERYX_GATEWAY_WEB") {
         Ok(value) => {
             web::Mode::parse(&value).context("KERYX_GATEWAY_WEB must be off, auto or on")?
@@ -592,8 +597,9 @@ pub async fn run_gateway() -> anyhow::Result<()> {
         .transpose()
         .context("invalid KERYX_GATEWAY_DAILY_LIMIT_SOMPI")?;
     let backend = NativeBackend::connect(
-        Config::load()?,
+        config,
         relay,
+        explorer,
         Duration::from_secs(wait),
         daily_limit,
         web_endpoint,
