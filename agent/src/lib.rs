@@ -64,7 +64,8 @@ impl Config {
     }
 }
 
-const BYTES_PER_TOKEN: usize = 3;
+/// Bytes per token in tenths, sized for digit-dense text.
+const BYTES_PER_TOKEN_X10: usize = 23;
 
 /// Longest chat prompt, in bytes, sent for `tier` under `max_tokens`.
 pub(crate) fn chat_prompt_limit(tier: u8, max_tokens: u32) -> usize {
@@ -74,7 +75,8 @@ pub(crate) fn chat_prompt_limit(tier: u8, max_tokens: u32) -> usize {
         keryx_consensus_core::config::params::Lineup::H18,
     )
     .unwrap_or_default() as usize
-        * BYTES_PER_TOKEN
+        * BYTES_PER_TOKEN_X10
+        / 10
 }
 
 /// Longest encoded decision, in bytes, sent for the decision `tier`.
