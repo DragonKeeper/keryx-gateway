@@ -240,7 +240,8 @@ impl NativeBackend {
             .store
             .reserved(&self.network)
             .map_err(|_| ApiError::internal())?;
-        let web_sources = super::prompt::finish(&mut input, &self.client, &self.web_endpoint).await;
+        let web_sources =
+            super::prompt::finish(&mut input, &self.client, &self.web_endpoint).await?;
         let mut request = self.node.prepare(&input, Some(model_id), &reserved).await.map_err(|_| {
             ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "preparation_failed", "The wallet could not prepare the request. Check the trusted node, provider availability, and wallet funding.")
         })?;

@@ -244,11 +244,13 @@ impl ChatRequest {
         let asked_now = messages
             .last()
             .is_some_and(|message| matches!(message.role, Role::User));
-        let searched = asked_now
-            && (self
+        let web_required = asked_now
+            && self
                 .web_search_options
                 .as_ref()
-                .is_some_and(|v| !v.is_null())
+                .is_some_and(|v| !v.is_null());
+        let searched = asked_now
+            && (web_required
                 || match web_mode {
                     web::Mode::Off => false,
                     web::Mode::On => true,
@@ -256,6 +258,7 @@ impl ChatRequest {
                 });
         let augment = prompt::Augment {
             web_query: searched.then(|| web::search_query(question, previous)),
+            web_required,
             question: question.clone(),
         };
         let prompt = if let [message] = messages.as_slice()

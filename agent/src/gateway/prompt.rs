@@ -1,8 +1,9 @@
+use axum::http::StatusCode;
 use reqwest::Client;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
-use super::{language, web};
+use super::{ApiError, language, web};
 use crate::RequestInput;
 
 /// Room kept in the prompt budget for the date line.
@@ -12,6 +13,8 @@ const GUIDANCE: &str = "Reply in the language of the user's message below, whate
 /// What the gateway adds to a chat prompt before sealing it.
 pub(crate) struct Augment {
     pub(super) web_query: Option<String>,
+    /// The client asked for the web: no results means no request.
+    pub(super) web_required: bool,
     pub(super) question: Zeroizing<String>,
 }
 
@@ -104,8 +107,10 @@ pub(super) async fn finish(
     input: &mut RequestInput,
     client: &Client,
     endpoint: &str,
-) -> Option<Vec<web::Source>> {
-    let augment = input.augment.take()?;
+) -> Result<Option<Vec<web::Source>>, ApiError> {
+    let Some(augment) = input.augment.take() else {
+        return Ok(None);
+    };
     let limit = crate::chat_prompt_limit(input.tier, input.max_tokens);
     let date = date_line(now_secs());
     let mut head = date.clone();
@@ -120,6 +125,13 @@ pub(super) async fn finish(
         } else {
             None
         };
+        if found.is_none() && augment.web_required {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "web_search_unavailable",
+                "Web search returned no results, so nothing was sent or charged. Retry later, or without web_search_options.",
+            ));
+        }
         sources = Some(Vec::new());
         if let Some((block, found)) = found {
             head.push_str(&block);
@@ -131,7 +143,7 @@ pub(super) async fn finish(
         }
     }
     input.prompt = Zeroizing::new(format!("{head}{}{tail}", input.prompt.as_str()));
-    sources
+    Ok(sources)
 }
 
 #[cfg(test)]
@@ -154,7 +166,7 @@ mod tests {
         );
     }
 
-    fn chat(text: &str, web_query: Option<&str>) -> RequestInput {
+    fn chat(text: &str, web_query: Option<&str>, web_required: bool) -> RequestInput {
         RequestInput {
             tier: 2,
             prompt: Zeroizing::new(text.to_owned()),
@@ -163,6 +175,7 @@ mod tests {
             decision: None,
             augment: Some(Augment {
                 web_query: web_query.map(str::to_owned),
+                web_required,
                 question: Zeroizing::new(text.to_owned()),
             }),
         }
@@ -182,9 +195,11 @@ mod tests {
     #[tokio::test]
     async fn adds_the_date_and_web_results() {
         let client = crate::relay_client().unwrap();
-        let mut plain = chat("Bonjour, quelle heure est-il ?", None);
+        let mut plain = chat("Bonjour, quelle heure est-il ?", None, false);
         assert_eq!(
-            finish(&mut plain, &client, "http://127.0.0.1:1").await,
+            finish(&mut plain, &client, "http://127.0.0.1:1")
+                .await
+                .unwrap(),
             None
         );
         assert!(plain.prompt.starts_with("Current date and time: "));
@@ -193,12 +208,33 @@ mod tests {
         let mut failed = chat(
             "Quel est le cours de l'or aujourd'hui ?",
             Some("cours de l'or"),
+            false,
         );
         assert_eq!(
-            finish(&mut failed, &client, "http://127.0.0.1:1").await,
+            finish(&mut failed, &client, "http://127.0.0.1:1")
+                .await
+                .unwrap(),
             Some(Vec::new())
         );
         assert!(!failed.prompt.contains("WEB SEARCH RESULTS"));
+
+        let mut required = chat(
+            "Quel est le cours de l'or aujourd'hui ?",
+            Some("cours de l'or"),
+            true,
+        );
+        let refused = finish(&mut required, &client, "http://127.0.0.1:1")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refused.code, "web_search_unavailable");
+        let empty = fake_relay(serde_json::json!({"engine": "test", "results": []})).await;
+        let mut required = chat(
+            "Quel est le cours de l'or aujourd'hui ?",
+            Some("cours de l'or"),
+            true,
+        );
+        assert!(finish(&mut required, &client, &empty).await.is_err());
 
         let url = fake_relay(serde_json::json!({
             "engine": "test", "fetchedAt": "2026-12-04T10:47:30.218Z", "query": "cours de l'or",
@@ -208,8 +244,9 @@ mod tests {
         let mut found = chat(
             "Quel est le cours de l'or aujourd'hui ?",
             Some("cours de l'or"),
+            true,
         );
-        let sources = finish(&mut found, &client, &url).await.unwrap();
+        let sources = finish(&mut found, &client, &url).await.unwrap().unwrap();
         assert_eq!(sources[0].url, "https://example.com/or");
         assert!(found.prompt.contains(
             "WEB SEARCH RESULTS — today is Fri, 04 Dec 2026 (2026-12-04). Fetched at 2026-12-04T10:47:30Z for the query \"cours de l'or\"."
